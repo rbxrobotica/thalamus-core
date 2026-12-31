@@ -2739,6 +2739,72 @@ async fn rbx_tool_decision_idempotency_emits_lifecycle_once() {
 }
 
 #[tokio::test]
+async fn rbx_session_and_run_idempotency_emit_lifecycle_once() {
+    let (app, _store) = rbx_lifecycle_app();
+    let session_key = uuid::Uuid::new_v4().to_string();
+    let mut req = session_request();
+    req["idempotency_key"] = json!(session_key);
+    let mut session_id = String::new();
+    for _ in 0..3 {
+        let (status, session) = post_json_with_auth(
+            &app,
+            "/rbx/v1/sessions",
+            Some("rbxsess_leandro"),
+            req.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        if session_id.is_empty() {
+            session_id = session["session_id"].as_str().unwrap().to_owned();
+        } else {
+            assert_eq!(session["session_id"].as_str(), Some(session_id.as_str()));
+        }
+    }
+    let run_key = uuid::Uuid::new_v4().to_string();
+    let mut run_id = String::new();
+    for _ in 0..3 {
+        let (status, run) = post_json_with_auth(
+            &app,
+            &format!("/rbx/v1/sessions/{session_id}/runs"),
+            Some("rbxsess_leandro"),
+            json!({ "model_alias": "glm-test", "idempotency_key": run_key }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        if run_id.is_empty() {
+            run_id = run["run_id"].as_str().unwrap().to_owned();
+        } else {
+            assert_eq!(run["run_id"].as_str(), Some(run_id.as_str()));
+        }
+    }
+    let (status, body) =
+        send_with_auth(app.clone(), "GET", &format!("/v1/audit/{session_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = body["events"].as_array().cloned().unwrap_or_default();
+    let sessions = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "Lifecycle"
+                && e["details"]["entity_type"] == "session"
+                && e["details"]["action"] == "session_created"
+        })
+        .count();
+    let runs = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "Lifecycle"
+                && e["details"]["entity_type"] == "run"
+                && e["details"]["action"] == "run_created"
+        })
+        .count();
+    assert_eq!(
+        sessions, 1,
+        "replayed session emits one lifecycle: {events:?}"
+    );
+    assert_eq!(runs, 1, "replayed run emits one lifecycle: {events:?}");
+}
+
+#[tokio::test]
 async fn rbx_approval_idempotency_requires_session_id() {
     let (app, _store) = rbx_lifecycle_app();
     let key = uuid::Uuid::new_v4().to_string();

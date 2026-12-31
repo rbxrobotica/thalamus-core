@@ -240,6 +240,33 @@ mod tests {
     }
 
     #[test]
+    fn session_fingerprint_changes_with_principal() {
+        let a = SessionCreationFingerprint::new(
+            "rbx",
+            "rbx-agent-bridge",
+            "kulinaryos",
+            "coding",
+            Some("alice@example.com"),
+            "governed_llm_access",
+            None,
+            None,
+        )
+        .hash_hex();
+        let b = SessionCreationFingerprint::new(
+            "rbx",
+            "rbx-agent-bridge",
+            "kulinaryos",
+            "coding",
+            Some("bob@example.com"),
+            "governed_llm_access",
+            None,
+            None,
+        )
+        .hash_hex();
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn approval_fingerprint_changes_with_tenant_or_source_system() {
         let session_id = Uuid::new_v4();
         let f1 = ApprovalFingerprint::new(

@@ -1059,6 +1059,51 @@ fn session_and_run_idempotency_survive_restart_and_token_rotation() {
 }
 
 #[test]
+fn replay_outcomes_and_closed_session_run_replay() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = PostgresAudit::connect(&url).expect("connect");
+    let key = format!("outcome-{}", Uuid::new_v4());
+    let input = new_session_input(Some(&key));
+    let (first, first_replayed) = store.create_session_outcome(&input).expect("first");
+    assert!(!first_replayed, "fresh session is not a replay");
+    let (second, second_replayed) = store.create_session_outcome(&input).expect("replay");
+    assert!(second_replayed, "identical retry is a replay");
+    assert_eq!(first.session_id, second.session_id);
+
+    let run_key = format!("outcome-run-{}", Uuid::new_v4());
+    let (run, run_replayed) = store
+        .create_run_outcome(&first.session_id, Some("glm-test"), Some(&run_key))
+        .expect("fresh run");
+    assert!(!run_replayed);
+    let (run_again, run_again_replayed) = store
+        .create_run_outcome(&first.session_id, Some("glm-test"), Some(&run_key))
+        .expect("replay run");
+    assert!(run_again_replayed);
+    assert_eq!(run.run_id, run_again.run_id);
+
+    // Closing the session must still replay an already-created run by key
+    // (checked before the closed-session refusal), while a new turn key is
+    // refused. The Bridge relies on this ordering to avoid duplicate runs.
+    store.close_session(&first.session_id).expect("close");
+    let replayed_after_close = store
+        .create_run(&first.session_id, Some("glm-test"), Some(&run_key))
+        .expect("existing run replays after close");
+    assert_eq!(replayed_after_close.run_id, run.run_id);
+    assert!(matches!(
+        store.create_run(
+            &first.session_id,
+            Some("glm-test"),
+            Some(&format!("new-turn-{}", Uuid::new_v4())),
+        ),
+        Err(CreateRunError::SessionClosed)
+    ));
+}
+
+#[test]
 fn concurrent_session_and_run_idempotency_collapses_to_one_row() {
     let Some(url) = test_url() else {
         eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");

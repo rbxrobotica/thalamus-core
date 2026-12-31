@@ -127,6 +127,15 @@ impl PostgresAudit {
         &self,
         input: &NewSessionInput,
     ) -> Result<SessionRecord, CreateSessionError> {
+        self.create_session_outcome(input).map(|(record, _)| record)
+    }
+
+    /// Create or replay a session, returning `(record, replayed)` so routes
+    /// only emit a lifecycle event for a genuinely new row.
+    pub fn create_session_outcome(
+        &self,
+        input: &NewSessionInput,
+    ) -> Result<(SessionRecord, bool), CreateSessionError> {
         off_runtime(|| {
             let mut conn = self.pool.get().map_err(AuditStoreError::from)?;
             let mut tx = conn.transaction().map_err(AuditStoreError::from)?;
@@ -193,7 +202,7 @@ impl PostgresAudit {
                         .map_err(AuditStoreError::from)?
                         .expect("idempotency key points at existing session");
                     tx.commit().map_err(AuditStoreError::from)?;
-                    return Ok(record);
+                    return Ok((record, true));
                 }
             } else {
                 tx.execute(
@@ -219,7 +228,7 @@ impl PostgresAudit {
                 .map_err(AuditStoreError::from)?
                 .expect("session row just inserted");
             tx.commit().map_err(AuditStoreError::from)?;
-            Ok(record)
+            Ok((record, false))
         })
     }
 
@@ -259,6 +268,18 @@ impl PostgresAudit {
         model_alias: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> Result<RunRecord, CreateRunError> {
+        self.create_run_outcome(session_id, model_alias, idempotency_key)
+            .map(|(record, _)| record)
+    }
+
+    /// Create or replay a run, returning `(record, replayed)` for lifecycle
+    /// event suppression on idempotent replays.
+    pub fn create_run_outcome(
+        &self,
+        session_id: &Uuid,
+        model_alias: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<(RunRecord, bool), CreateRunError> {
         off_runtime(|| {
             let mut conn = self.pool.get().map_err(AuditStoreError::from)?;
             let mut tx = conn.transaction().map_err(AuditStoreError::from)?;
@@ -284,7 +305,7 @@ impl PostgresAudit {
                         .map_err(AuditStoreError::from)?
                         .expect("idempotency key points at existing run");
                     tx.commit().map_err(AuditStoreError::from)?;
-                    return Ok(record);
+                    return Ok((record, true));
                 }
             }
 
@@ -347,7 +368,7 @@ impl PostgresAudit {
                         .map_err(AuditStoreError::from)?
                         .expect("idempotency key points at existing run");
                     tx.commit().map_err(AuditStoreError::from)?;
-                    return Ok(record);
+                    return Ok((record, true));
                 }
             } else {
                 tx.execute(
@@ -361,7 +382,7 @@ impl PostgresAudit {
                 .map_err(AuditStoreError::from)?
                 .expect("run row just inserted");
             tx.commit().map_err(AuditStoreError::from)?;
-            Ok(record)
+            Ok((record, false))
         })
     }
 

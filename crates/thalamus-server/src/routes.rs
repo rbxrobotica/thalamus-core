@@ -2110,16 +2110,18 @@ pub async fn rbx_create_session(
         source_system: caller.client_app_id.clone().unwrap_or_default(),
         idempotency_key: req.idempotency_key,
     };
-    match state.session_store.create_session(&input) {
-        Ok(record) => {
-            emit_lifecycle(
-                &state,
-                &record.session_id,
-                "session",
-                &record.session_id,
-                "session_created",
-                record.principal.as_deref(),
-            );
+    match state.session_store.create_session_outcome(&input) {
+        Ok((record, replayed)) => {
+            if !replayed {
+                emit_lifecycle(
+                    &state,
+                    &record.session_id,
+                    "session",
+                    &record.session_id,
+                    "session_created",
+                    record.principal.as_deref(),
+                );
+            }
             if let Some(resp) = durable_audit_guard(&state) {
                 return resp;
             }
@@ -2238,20 +2240,22 @@ pub async fn rbx_create_run(
         return invalid_id("session");
     };
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    match state.session_store.create_run(
+    match state.session_store.create_run_outcome(
         &session_id,
         req.model_alias.as_deref(),
         req.idempotency_key.as_deref(),
     ) {
-        Ok(record) => {
-            emit_lifecycle(
-                &state,
-                &session_id,
-                "run",
-                &record.run_id,
-                "run_created",
-                caller.subject.as_deref(),
-            );
+        Ok((record, replayed)) => {
+            if !replayed {
+                emit_lifecycle(
+                    &state,
+                    &session_id,
+                    "run",
+                    &record.run_id,
+                    "run_created",
+                    caller.subject.as_deref(),
+                );
+            }
             if let Some(resp) = durable_audit_guard(&state) {
                 return resp;
             }

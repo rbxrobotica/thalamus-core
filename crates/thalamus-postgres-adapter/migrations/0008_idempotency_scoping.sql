@@ -14,6 +14,9 @@
 -- old keys remain replayable within the same tenant; new requests with an
 -- idempotency key require a verified client_app_id upstream.
 
+-- The pre-0008 global unique index (0002) guaranteed that legacy
+-- idempotency_key values are globally unique, so backfilling every legacy row
+-- with source_system = '' cannot violate the new scoped unique index below.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS source_system text NOT NULL DEFAULT '';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS idempotency_fingerprint text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS idempotency_fingerprint text;
