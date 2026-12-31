@@ -60,6 +60,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0008_idempotency_scoping",
         include_str!("../migrations/0008_idempotency_scoping.sql"),
     ),
+    (
+        "0009_run_execution_recovery",
+        include_str!("../migrations/0009_run_execution_recovery.sql"),
+    ),
+    (
+        "0010_run_ledger_finops",
+        include_str!("../migrations/0010_run_ledger_finops.sql"),
+    ),
 ];
 
 /// The sync `postgres` client drives its own internal tokio runtime; calling

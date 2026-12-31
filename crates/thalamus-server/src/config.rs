@@ -92,3 +92,17 @@ pub fn load_config(path: &str) -> Result<ServerConfig, Box<dyn std::error::Error
     let policies = file.policies.into_iter().map(Into::into).collect();
     Ok(ServerConfig { listen, policies })
 }
+
+/// Age after which an execution claim left `executing` (crash/disconnect) is
+/// considered interrupted and recovered as terminal `outcome_unknown`.
+/// Configurable via `THALAMUS_STALE_RUN_SECONDS`; defaults to 15 minutes,
+/// comfortably above the pilot policy max_latency_ms (300 s). Values below
+/// 30 seconds are rejected by falling back to the default so an operator
+/// typo cannot recover in-flight calls.
+pub fn stale_run_seconds() -> i64 {
+    std::env::var("THALAMUS_STALE_RUN_SECONDS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|secs| (30..=86_400).contains(secs))
+        .unwrap_or(900)
+}

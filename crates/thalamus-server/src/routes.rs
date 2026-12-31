@@ -2025,7 +2025,7 @@ fn store_error(message: &str) -> Response {
 
 /// Emit a lifecycle audit event. The audit stream is the session id, so one
 /// session's whole lifecycle forms a single hash chain in the durable store.
-fn emit_lifecycle(
+pub(crate) fn emit_lifecycle(
     state: &AppState,
     session_id: &Uuid,
     entity_type: &str,
@@ -2850,7 +2850,7 @@ fn prepare_run_call(
         .session_store
         .run_with_session(&run_id)
         .map_err(|e| store_error(&e))?;
-    let Some((_, owner_session)) = lookup else {
+    let Some((run_record, owner_session)) = lookup else {
         return Err(typed_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -2881,6 +2881,25 @@ fn prepare_run_call(
         ));
     }
 
+    // A claim left `executing` by a crashed/interrupted server is never
+    // re-executed automatically: once stale, recover it to terminal
+    // `outcome_unknown` so a retry receives a deterministic refusal rather
+    // than staying wedged forever. Lazy check here complements startup and
+    // daily maintenance recovery.
+    if run_record.execution_state == thalamus_core::RUN_EXECUTION_EXECUTING {
+        let stale_after = crate::config::stale_run_seconds();
+        let claimed_at = run_record
+            .execution_claimed_at
+            .unwrap_or(run_record.started_at);
+        let cutoff = time::OffsetDateTime::now_utc() - time::Duration::seconds(stale_after);
+        if claimed_at < cutoff {
+            state
+                .session_store
+                .recover_stale_run_executions(stale_after)
+                .map_err(|e| store_error(&e))?;
+        }
+    }
+
     // Atomic 1:1 execution claim (I5/I6) + budget re-check under lock (I9).
     let (run, session) =
         state
@@ -2906,6 +2925,12 @@ fn prepare_run_call(
                     StatusCode::CONFLICT,
                     "run_already_executed",
                     "a call was already executed on this run",
+                    false,
+                ),
+                crate::ports::sessions::ClaimRunError::OutcomeUnknown => typed_error(
+                    StatusCode::CONFLICT,
+                    "run_outcome_unknown",
+                    "run execution was interrupted and its provider outcome is unknown; do not retry this run",
                     false,
                 ),
                 crate::ports::sessions::ClaimRunError::BudgetExceeded {

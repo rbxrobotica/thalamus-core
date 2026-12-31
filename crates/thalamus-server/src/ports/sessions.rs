@@ -69,6 +69,9 @@ pub enum ClaimRunError {
     SessionClosed,
     RunNotActive,
     AlreadyExecuted,
+    /// A stale in-flight execution was recovered as indeterminate; the same
+    /// run must not be executed again.
+    OutcomeUnknown,
     BudgetExceeded {
         scope_type: String,
         scope_ref: String,
@@ -208,6 +211,14 @@ pub trait SessionStore: Send + Sync {
         final_status: &str,
         outcome: &serde_json::Value,
     ) -> Result<(), String>;
+    /// Recover claims left `executing` longer than `stale_after_seconds` by a
+    /// crashed/interrupted server. They become terminal `outcome_unknown` and
+    /// are never automatically re-executed (the provider may have billed the
+    /// request). Returns the recovered run records.
+    fn recover_stale_run_executions(
+        &self,
+        stale_after_seconds: i64,
+    ) -> Result<Vec<RunRecord>, String>;
     /// Add consumed tokens to every budget governing this session.
     fn record_usage(&self, session_id: &Uuid, tokens: i64) -> Result<(), String>;
 }
@@ -414,6 +425,7 @@ impl SessionStore for InMemorySessionStore {
             backend_id: None,
             started_at: OffsetDateTime::now_utc(),
             finished_at: None,
+            execution_claimed_at: None,
             metadata: serde_json::json!({}),
         };
         if let (Some(key), Some(fingerprint)) = (idempotency_key, &fingerprint) {
@@ -549,6 +561,11 @@ impl SessionStore for InMemorySessionStore {
         if session.status == SessionStatus::Closed {
             return Err(ClaimRunError::SessionClosed);
         }
+        // A recovered interrupted execution is terminal unknown; never retry
+        // the same run automatically (the provider may have billed it).
+        if run.execution_state == thalamus_core::RUN_EXECUTION_OUTCOME_UNKNOWN {
+            return Err(ClaimRunError::OutcomeUnknown);
+        }
         // An executed run reports run_already_executed even after its status
         // turned terminal: the 1:1 violation is the more precise refusal.
         if run.execution_state != thalamus_core::RUN_EXECUTION_PENDING {
@@ -573,7 +590,43 @@ impl SessionStore for InMemorySessionStore {
         }
         let run = state.runs.get_mut(run_id).expect("run present above");
         run.execution_state = thalamus_core::RUN_EXECUTION_EXECUTING.to_owned();
+        run.execution_claimed_at = Some(OffsetDateTime::now_utc());
         Ok((run.clone(), session))
+    }
+
+    fn recover_stale_run_executions(
+        &self,
+        stale_after_seconds: i64,
+    ) -> Result<Vec<RunRecord>, String> {
+        let stale_after = stale_after_seconds.max(1);
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(stale_after);
+        let mut state = self.state.lock().unwrap();
+        let ids: Vec<Uuid> = state
+            .runs
+            .values()
+            .filter(|run| {
+                run.execution_state == thalamus_core::RUN_EXECUTION_EXECUTING
+                    && run.execution_claimed_at.unwrap_or(run.started_at) < cutoff
+            })
+            .map(|run| run.run_id)
+            .collect();
+        let mut recovered = Vec::new();
+        for id in ids {
+            if let Some(run) = state.runs.get_mut(&id) {
+                run.status = RunStatus::Failed;
+                run.execution_state = thalamus_core::RUN_EXECUTION_OUTCOME_UNKNOWN.to_owned();
+                run.finished_at = Some(OffsetDateTime::now_utc());
+                if let Some(meta) = run.metadata.as_object_mut() {
+                    meta.insert(
+                        "backend_error".to_owned(),
+                        serde_json::json!("execution_interrupted"),
+                    );
+                    meta.insert("outcome_unknown".to_owned(), serde_json::json!(true));
+                }
+                recovered.push(run.clone());
+            }
+        }
+        Ok(recovered)
     }
 
     fn finish_run_execution(
@@ -816,6 +869,9 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
                 thalamus_postgres_adapter::ClaimRunError::AlreadyExecuted => {
                     ClaimRunError::AlreadyExecuted
                 }
+                thalamus_postgres_adapter::ClaimRunError::OutcomeUnknown => {
+                    ClaimRunError::OutcomeUnknown
+                }
                 thalamus_postgres_adapter::ClaimRunError::BudgetExceeded {
                     scope_type,
                     scope_ref,
@@ -841,6 +897,17 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
             run_id,
             final_status,
             outcome,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn recover_stale_run_executions(
+        &self,
+        stale_after_seconds: i64,
+    ) -> Result<Vec<RunRecord>, String> {
+        thalamus_postgres_adapter::PostgresAudit::recover_stale_run_executions(
+            self,
+            stale_after_seconds,
         )
         .map_err(|e| e.to_string())
     }

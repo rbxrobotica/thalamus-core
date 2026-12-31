@@ -115,6 +115,7 @@ added here or in sibling repositories as the architecture lands.
 | [docs/02-architecture/pre-call-and-post-call-responsibilities.md](docs/02-architecture/pre-call-and-post-call-responsibilities.md) | The two mediation phases |
 | [docs/02-architecture/observability-and-evaluation.md](docs/02-architecture/observability-and-evaluation.md) | OpenTelemetry, Langfuse, Prometheus, Grafana |
 | [docs/02-architecture/agentgateway-and-data-plane.md](docs/02-architecture/agentgateway-and-data-plane.md) | Backend adapter model |
+| [docs/02-architecture/finops-and-cost-accounting.md](docs/02-architecture/finops-and-cost-accounting.md) | ADR-0031 vocabulary mapping, cost projection and crash recovery |
 | [docs/03-integration/cross-product-positioning.md](docs/03-integration/cross-product-positioning.md) | Strategos, TruthMetal, Robson, Eden |
 | [docs/99-reference/design-decisions.md](docs/99-reference/design-decisions.md) | Decision log (Foundation entries superseded) |
 | [rbx-governance ADR-0401](../rbx-governance/docs/adr/ADR-0401-thalamus-inline-mediated-mode.md) | Proposed inline mediated mode for institutional LLM access |

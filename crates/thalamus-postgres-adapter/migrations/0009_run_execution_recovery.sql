@@ -1,0 +1,20 @@
+-- 0009_run_execution_recovery.sql
+-- A run bound to a governed call is atomically claimed (`executing`) before
+-- the backend is invoked. If the server crashes between claim and finalize,
+-- the row previously stayed `executing` forever: neither a retry nor a new
+-- execution could distinguish "never called" from "provider outcome unknown".
+--
+-- Record when the claim was made so a controlled recovery can mark stale
+-- interrupted executions as `outcome_unknown` without ever redispatching an
+-- inference that may already have been billed. Rows claimed before this
+-- migration fall back to started_at in the recovery predicate.
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_claimed_at timestamptz;
+
+UPDATE runs
+SET execution_claimed_at = started_at
+WHERE execution_state = 'executing' AND execution_claimed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS runs_executing_claimed_idx
+    ON runs (execution_claimed_at)
+    WHERE execution_state = 'executing';
