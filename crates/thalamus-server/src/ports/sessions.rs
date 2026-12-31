@@ -146,6 +146,10 @@ pub trait SessionStore: Send + Sync {
         &self,
         input: &NewSession,
     ) -> Result<(SessionRecord, bool), CreateSessionError>;
+    #[allow(
+        dead_code,
+        reason = "convenience wrapper for callers that only need the record"
+    )]
     fn create_session(&self, input: &NewSession) -> Result<SessionRecord, CreateSessionError> {
         self.create_session_outcome(input).map(|(record, _)| record)
     }
@@ -157,6 +161,10 @@ pub trait SessionStore: Send + Sync {
         model_alias: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> Result<(RunRecord, bool), CreateRunError>;
+    #[allow(
+        dead_code,
+        reason = "convenience wrapper for callers that only need the record"
+    )]
     fn create_run(
         &self,
         session_id: &Uuid,
