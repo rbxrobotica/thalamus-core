@@ -3278,6 +3278,43 @@ async fn run_call_rejects_second_execution_on_same_run() {
 }
 
 #[tokio::test]
+async fn interrupted_run_recovers_as_outcome_unknown_and_is_not_retried() {
+    let backend = counting_backend();
+    let (app, store) = run_call_app(kulinaryos_policy(false), backend.clone());
+    let (_, run_id) = create_session_and_run(&app).await;
+    let run_uuid = uuid::Uuid::parse_str(&run_id).unwrap();
+
+    // Simulate a server crash after the atomic claim, before finalize: the
+    // store row is left `executing`. After the stale threshold, recovery must
+    // mark it terminal unknown and the governed call surface must refuse the
+    // same run without invoking the backend again.
+    let (claimed, _) = store.claim_run_execution(&run_uuid).expect("claim");
+    assert_eq!(claimed.execution_state, "executing");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let recovered = store
+        .recover_stale_run_executions(1)
+        .expect("recover stale run");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].execution_state, "outcome_unknown");
+
+    let (status, body) = post_json_with_auth(
+        &app,
+        &format!("/rbx/v1/runs/{run_id}/calls"),
+        Some("rbxsess_leandro"),
+        chat_call_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(body["error"]["code"], "run_outcome_unknown");
+    assert_eq!(body["error"]["retryable"], false);
+    assert_eq!(
+        backend.call_count(),
+        0,
+        "interrupted run must not re-execute"
+    );
+}
+
+#[tokio::test]
 async fn run_call_rejects_exhausted_budget_with_429() {
     let backend = counting_backend();
     let (app, store) = run_call_app(kulinaryos_policy(false), backend.clone());

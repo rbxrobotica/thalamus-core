@@ -60,6 +60,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0008_idempotency_scoping",
         include_str!("../migrations/0008_idempotency_scoping.sql"),
     ),
+    (
+        "0009_run_execution_recovery",
+        include_str!("../migrations/0009_run_execution_recovery.sql"),
+    ),
+    (
+        "0010_run_ledger_finops",
+        include_str!("../migrations/0010_run_ledger_finops.sql"),
+    ),
 ];
 
 /// The sync `postgres` client drives its own internal tokio runtime; calling
@@ -82,6 +90,8 @@ pub enum AuditStoreError {
     Pool(#[from] r2d2::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("state conflict: {0}")]
+    StateConflict(String),
 }
 
 /// Pre-call record recovered from the durable store.
@@ -100,8 +110,18 @@ impl PostgresAudit {
     /// Connect and fail fast: the pilot must not run without authoritative
     /// audit storage.
     pub fn connect(database_url: &str) -> Result<Self, AuditStoreError> {
-        let config: postgres::Config = database_url.parse().map_err(AuditStoreError::Postgres)?;
+        let mut config: postgres::Config = database_url
+            .parse::<postgres::Config>()
+            .map_err(AuditStoreError::Postgres)?;
+        config.connect_timeout(Duration::from_secs(5));
         off_runtime(move || {
+            // Direct probe first so startup failures expose the PostgreSQL
+            // cause (e.g. remaining connection slots) instead of only r2d2's
+            // generic timeout wrapper. It uses the same 5 s connect timeout as
+            // the pool so a black-holed database cannot hang startup.
+            let mut probe = config.connect(NoTls)?;
+            probe.batch_execute("SELECT 1")?;
+            drop(probe);
             let manager = PostgresConnectionManager::new(config, NoTls);
             let pool = r2d2::Pool::builder()
                 .max_size(5)

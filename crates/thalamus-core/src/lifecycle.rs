@@ -65,9 +65,13 @@ pub enum RunStatus {
 /// Execution claim states for the 1:1 run <-> call invariant: a run starts
 /// `pending`, is atomically claimed to `executing` by the governed call
 /// surface, and ends `executed`. A second call on the same run is refused.
+/// A stale interrupted claim becomes `outcome_unknown`: it is terminal and
+/// never automatically redispayed because the provider may already have
+/// executed (and billed) the request.
 pub const RUN_EXECUTION_PENDING: &str = "pending";
 pub const RUN_EXECUTION_EXECUTING: &str = "executing";
 pub const RUN_EXECUTION_EXECUTED: &str = "executed";
+pub const RUN_EXECUTION_OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
 pub fn default_run_execution_state() -> String {
     RUN_EXECUTION_PENDING.to_owned()
@@ -86,6 +90,10 @@ pub struct RunRecord {
     pub started_at: OffsetDateTime,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub finished_at: Option<OffsetDateTime>,
+    /// When the atomic execution claim was taken (`executing`). Used only by
+    /// stale-claim recovery; absent for runs created before migration 0009.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub execution_claimed_at: Option<OffsetDateTime>,
     pub metadata: serde_json::Value,
 }
 

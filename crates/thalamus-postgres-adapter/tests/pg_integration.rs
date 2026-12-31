@@ -251,7 +251,9 @@ fn run_ledger_projects_the_audited_columns() {
         .query_one(
             "SELECT principal, model_alias, prompt_tokens, completion_tokens, total_tokens,
                     latency_ms, cost_micros, cost_basis, cost_currency, status, audit_id,
-                    repository, branch
+                    repository, branch, monitored_cost_micros, monitored_cost_basis,
+                    monitored_cost_currency, billed_cost_micros, reconciled_cost_micros,
+                    cost_projection_version
              FROM run_ledger WHERE run_id = $1",
             &[&run.run_id],
         )
@@ -285,6 +287,18 @@ fn run_ledger_projects_the_audited_columns() {
     assert_eq!(
         row.get::<_, Option<String>>(12).as_deref(),
         Some("feat/kds-button")
+    );
+    // ADR-0031 canonical vocabulary: current price-book output is monitored
+    // cost from observed usage; billed/reconciled stay explicitly NULL until
+    // an external billing reconciliation supplies evidence.
+    assert_eq!(row.get::<_, Option<i64>>(13), Some(13_800));
+    assert_eq!(row.get::<_, Option<String>>(14).as_deref(), Some("metered"));
+    assert_eq!(row.get::<_, Option<String>>(15).as_deref(), Some("USD"));
+    assert_eq!(row.get::<_, Option<i64>>(16), None);
+    assert_eq!(row.get::<_, Option<i64>>(17), None);
+    assert_eq!(
+        row.get::<_, Option<String>>(18).as_deref(),
+        Some("run_metadata_v1")
     );
 
     // A cancelled run still reaches the ledger, priced from its partial usage.
@@ -1059,6 +1073,162 @@ fn session_and_run_idempotency_survive_restart_and_token_rotation() {
 }
 
 #[test]
+fn stale_executing_run_recovers_as_outcome_unknown_without_reexecution() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = PostgresAudit::connect(&url).expect("connect");
+    let session = store
+        .create_session(&new_session_input(None))
+        .expect("session");
+    let run = store
+        .create_run(&session.session_id, Some("glm-test"), None)
+        .expect("run");
+    let (claimed, _) = store.claim_run_execution(&run.run_id).expect("claim");
+    assert_eq!(claimed.execution_state, "executing");
+    assert!(claimed.execution_claimed_at.is_some());
+
+    // Simulate a crash 20 minutes ago.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("direct client");
+    client
+        .execute(
+            "UPDATE runs SET execution_claimed_at = now() - interval '20 minutes' WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("age claim");
+    let recovered = store.recover_stale_run_executions(900).expect("recover");
+    assert_eq!(recovered.len(), 1);
+    let recovered = &recovered[0];
+    assert_eq!(recovered.run_id, run.run_id);
+    assert_eq!(recovered.status, RunStatus::Failed);
+    assert_eq!(recovered.execution_state, "outcome_unknown");
+    assert_eq!(
+        recovered
+            .metadata
+            .get("backend_error")
+            .and_then(|v| v.as_str()),
+        Some("execution_interrupted")
+    );
+    assert_eq!(
+        recovered
+            .metadata
+            .get("outcome_unknown")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(recovered.finished_at.is_some());
+    // Recovery is idempotent and the same run is never automatically retried.
+    assert!(store
+        .recover_stale_run_executions(900)
+        .expect("again")
+        .is_empty());
+    assert!(matches!(
+        store.claim_run_execution(&run.run_id),
+        Err(ClaimRunError::OutcomeUnknown)
+    ));
+    // A late finalize from the paused original instance must not overwrite
+    // the recovered outcome_unknown with a completed status/cost.
+    assert!(store
+        .finish_run_execution(
+            &run.run_id,
+            "completed",
+            &serde_json::json!({"audit_id": "late", "cost_micros": 999}),
+        )
+        .is_err());
+    let still_unknown = store
+        .run_with_session(&run.run_id)
+        .expect("lookup")
+        .expect("run exists")
+        .0;
+    assert_eq!(still_unknown.execution_state, "outcome_unknown");
+    assert_eq!(still_unknown.status, RunStatus::Failed);
+    let ledger = client
+        .query_one(
+            "SELECT status, execution_state, outcome_unknown, backend_error,
+                    monitored_cost_micros, billed_cost_micros
+             FROM run_ledger WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("ledger recovered run");
+    assert_eq!(ledger.get::<_, String>(0), "failed");
+    assert_eq!(ledger.get::<_, String>(1), "outcome_unknown");
+    assert_eq!(ledger.get::<_, Option<String>>(2).as_deref(), Some("true"));
+    assert_eq!(
+        ledger.get::<_, Option<String>>(3).as_deref(),
+        Some("execution_interrupted")
+    );
+    assert_eq!(ledger.get::<_, Option<i64>>(4), None);
+    assert_eq!(ledger.get::<_, Option<i64>>(5), None);
+}
+
+#[test]
+fn heartbeat_renewal_keeps_active_run_from_stale_recovery() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = PostgresAudit::connect(&url).expect("connect");
+    let session = store
+        .create_session(&new_session_input(None))
+        .expect("session");
+    let run = store
+        .create_run(&session.session_id, Some("glm-test"), None)
+        .expect("run");
+    store.claim_run_execution(&run.run_id).expect("claim");
+
+    // Simulate a live execution whose claim started 20 minutes ago: a
+    // heartbeat renewal must make it fresh again before recovery sweeps.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("direct client");
+    client
+        .execute(
+            "UPDATE runs SET execution_claimed_at = now() - interval '20 minutes' WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("age claim");
+    assert!(store
+        .renew_run_execution_lease(&run.run_id)
+        .expect("renew active lease"));
+    let age_seconds: f64 = client
+        .query_one(
+            "SELECT EXTRACT(EPOCH FROM (now() - execution_claimed_at))::float8
+             FROM runs WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("read renewed claim age")
+        .get(0);
+    assert!(
+        age_seconds < 5.0,
+        "heartbeat must refresh the claim timestamp, age={age_seconds}s"
+    );
+    assert!(
+        store
+            .recover_stale_run_executions(900)
+            .expect("recover")
+            .is_empty(),
+        "active heartbeat must prevent stale recovery"
+    );
+
+    store
+        .finish_run_execution(&run.run_id, "completed", &serde_json::json!({}))
+        .expect("finish");
+    assert!(
+        !store
+            .renew_run_execution_lease(&run.run_id)
+            .expect("renew after finish"),
+        "finished runs must not be renewed"
+    );
+    assert!(
+        !store
+            .renew_run_execution_lease(&Uuid::new_v4())
+            .expect("renew unknown"),
+        "unknown runs must not be renewed"
+    );
+}
+
+#[test]
 fn replay_outcomes_and_closed_session_run_replay() {
     let Some(url) = test_url() else {
         eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
@@ -1262,8 +1432,15 @@ fn legacy_idempotency_keys_migrate_without_cross_source_leak() {
             .expect("legacy run");
         drop(client);
 
-        let applied = PostgresAudit::run_migrations(&temp_url).expect("apply 0008");
-        assert_eq!(applied, vec!["0008_idempotency_scoping".to_owned()]);
+        let applied = PostgresAudit::run_migrations(&temp_url).expect("apply migrations");
+        assert_eq!(
+            applied,
+            vec![
+                "0008_idempotency_scoping".to_owned(),
+                "0009_run_execution_recovery".to_owned(),
+                "0010_run_ledger_finops".to_owned(),
+            ]
+        );
 
         let mut check =
             postgres::Client::connect(&temp_url, postgres::NoTls).expect("check connect");

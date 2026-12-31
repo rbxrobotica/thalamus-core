@@ -169,6 +169,37 @@ fn default_rate_limiter() -> Option<Arc<crate::rate_limit::RateLimiter>> {
 
 fn build_router(state: Arc<AppState>) -> Router {
     let credential_verifier = state.credential_verifier.clone();
+    // Recover runs whose execution claim was interrupted by a crash. They are
+    // marked terminal `outcome_unknown`, never re-executed, and recorded in
+    // the lifecycle audit trail.
+    match state
+        .session_store
+        .recover_stale_run_executions(crate::config::stale_run_seconds())
+    {
+        Ok(recovered) if !recovered.is_empty() => {
+            tracing::warn!(
+                recovered = recovered.len(),
+                "recovered stale executing runs as outcome_unknown"
+            );
+            for run in recovered {
+                routes::emit_lifecycle(
+                    &state,
+                    &run.session_id,
+                    "run",
+                    &run.run_id,
+                    "run_outcome_unknown",
+                    None,
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(
+                error = %crate::redact::redact(&err),
+                "failed to recover stale run executions at startup"
+            );
+        }
+    }
 
     let router = Router::new()
         .route("/healthz", get(routes::healthz))

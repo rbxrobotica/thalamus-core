@@ -95,6 +95,8 @@ pub enum ClaimRunError {
     RunNotActive,
     #[error("run already executed")]
     AlreadyExecuted,
+    #[error("run execution outcome is unknown")]
+    OutcomeUnknown,
     #[error("budget exhausted for {scope_type} {scope_ref}")]
     BudgetExceeded {
         scope_type: String,
@@ -756,6 +758,11 @@ impl PostgresAudit {
             if session.status == SessionStatus::Closed {
                 return Err(ClaimRunError::SessionClosed);
             }
+            // A recovered interrupted execution is terminal unknown; never
+            // re-execute the same run automatically.
+            if execution_state == "outcome_unknown" {
+                return Err(ClaimRunError::OutcomeUnknown);
+            }
             // An executed run reports run_already_executed even after its
             // status turned terminal: the 1:1 violation is the more precise
             // refusal.
@@ -777,7 +784,8 @@ impl PostgresAudit {
             }
 
             tx.execute(
-                "UPDATE runs SET execution_state = 'executing' WHERE run_id = $1",
+                "UPDATE runs SET execution_state = 'executing', execution_claimed_at = now()
+                 WHERE run_id = $1",
                 &[run_id],
             )
             .map_err(AuditStoreError::from)?;
@@ -799,13 +807,106 @@ impl PostgresAudit {
     ) -> Result<(), AuditStoreError> {
         off_runtime(|| {
             let mut conn = self.pool.get()?;
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE runs SET status = $2, execution_state = 'executed',
                         finished_at = now(), metadata = metadata || $3
-                 WHERE run_id = $1",
+                 WHERE run_id = $1
+                   AND execution_state IN ('pending', 'executing')",
                 &[run_id, &final_status, outcome],
             )?;
+            if updated == 0 {
+                return Err(AuditStoreError::StateConflict(
+                    "run was already finalized or recovered as outcome_unknown".to_owned(),
+                ));
+            }
             Ok(())
+        })
+    }
+
+    /// Mark stale interrupted executions as terminal `outcome_unknown` without
+    /// re-executing them. `stale_after_seconds` is clamped to at least 1.
+    pub fn recover_stale_run_executions(
+        &self,
+        stale_after_seconds: i64,
+    ) -> Result<Vec<RunRecord>, AuditStoreError> {
+        let stale_after_seconds = stale_after_seconds.max(1);
+        off_runtime(|| {
+            let mut conn = self.pool.get()?;
+            let mut tx = conn.transaction()?;
+            let rows = tx
+                .query(
+                    "UPDATE runs
+                     SET status = 'failed',
+                         execution_state = 'outcome_unknown',
+                         finished_at = now(),
+                         metadata = metadata || jsonb_build_object(
+                             'backend_error', 'execution_interrupted',
+                             'outcome_unknown', true)
+                     WHERE execution_state = 'executing'
+                       AND COALESCE(execution_claimed_at, started_at)
+                           < now() - ($1::bigint * interval '1 second')
+                     RETURNING run_id",
+                    &[&stale_after_seconds],
+                )
+                .map_err(AuditStoreError::from)?;
+            let ids: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+            let mut recovered = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(record) = run_by_id(&mut tx, &id).map_err(AuditStoreError::from)? {
+                    recovered.push(record);
+                }
+            }
+            tx.commit().map_err(AuditStoreError::from)?;
+            Ok(recovered)
+        })
+    }
+
+    /// Refresh the heartbeat timestamp of a live `executing` run.
+    pub fn renew_run_execution_lease(&self, run_id: &Uuid) -> Result<bool, AuditStoreError> {
+        off_runtime(|| {
+            let mut conn = self.pool.get()?;
+            let updated = conn.execute(
+                "UPDATE runs SET execution_claimed_at = now()
+                 WHERE run_id = $1 AND execution_state = 'executing'",
+                &[run_id],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    /// Scoped variant for the lazy retry path; only `run_id` can transition.
+    pub fn recover_stale_run_execution(
+        &self,
+        run_id: &Uuid,
+        stale_after_seconds: i64,
+    ) -> Result<Option<RunRecord>, AuditStoreError> {
+        let stale_after_seconds = stale_after_seconds.max(1);
+        off_runtime(|| {
+            let mut conn = self.pool.get()?;
+            let mut tx = conn.transaction()?;
+            let row = tx
+                .query_opt(
+                    "UPDATE runs
+                     SET status = 'failed',
+                         execution_state = 'outcome_unknown',
+                         finished_at = now(),
+                         metadata = metadata || jsonb_build_object(
+                             'backend_error', 'execution_interrupted',
+                             'outcome_unknown', true)
+                     WHERE run_id = $2
+                       AND execution_state = 'executing'
+                       AND COALESCE(execution_claimed_at, started_at)
+                           < now() - ($1::bigint * interval '1 second')
+                     RETURNING run_id",
+                    &[&stale_after_seconds, &run_id],
+                )
+                .map_err(AuditStoreError::from)?;
+            let recovered = match row {
+                Some(row) => run_by_id(&mut tx, &row.get(0)).map_err(AuditStoreError::from)?,
+                None => None,
+            };
+            tx.commit().map_err(AuditStoreError::from)?;
+            Ok(recovered)
         })
     }
 }
@@ -841,7 +942,7 @@ fn session_by_id(
 fn run_by_id(tx: &mut Transaction<'_>, id: &Uuid) -> Result<Option<RunRecord>, postgres::Error> {
     let row = tx.query_opt(
         "SELECT run_id, session_id, status, execution_state, model_alias, backend_id,
-                started_at, finished_at, metadata
+                started_at, finished_at, metadata, execution_claimed_at
          FROM runs WHERE run_id = $1",
         &[id],
     )?;
@@ -855,6 +956,7 @@ fn run_by_id(tx: &mut Transaction<'_>, id: &Uuid) -> Result<Option<RunRecord>, p
         started_at: row.get::<_, OffsetDateTime>(6),
         finished_at: row.get::<_, Option<OffsetDateTime>>(7),
         metadata: row.get(8),
+        execution_claimed_at: row.get::<_, Option<OffsetDateTime>>(9),
     }))
 }
 
