@@ -1011,3 +1011,261 @@ fn governance_no_idempotency_key_is_unaffected() {
         .expect("approval without idempotency_key skips session validation");
     assert!(matches!(approval, thalamus_core::RecordOutcome::Created(_)));
 }
+
+#[test]
+fn session_and_run_idempotency_survive_restart_and_token_rotation() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = PostgresAudit::connect(&url).expect("connect");
+
+    let session_key = format!("restart-session-{}", Uuid::new_v4());
+    let input = new_session_input(Some(&session_key));
+    let first = store.create_session(&input).expect("first session");
+
+    // A restarted bridge gets a fresh delegated token (new jti) for the same
+    // verified principal and client app. The logical session key must replay
+    // the original session, not conflict on the ephemeral token id.
+    drop(store);
+    let store = PostgresAudit::connect(&url).expect("reconnect");
+    let mut rotated = new_session_input(Some(&session_key));
+    rotated.tenant = input.tenant.clone();
+    rotated.product = input.product.clone();
+    rotated.workflow = input.workflow.clone();
+    rotated.principal = input.principal.clone();
+    rotated.source_system = input.source_system.clone();
+    rotated.repository = input.repository.clone();
+    rotated.branch = input.branch.clone();
+    rotated.delegation_token_id = Some("jti-rotated".to_owned());
+    let replayed = store.create_session(&rotated).expect("replay session");
+    assert_eq!(first.session_id, replayed.session_id);
+
+    let run_key = format!("restart-run-{}", Uuid::new_v4());
+    let run_a = store
+        .create_run(&first.session_id, Some("glm-test"), Some(&run_key))
+        .expect("first run");
+    drop(store);
+    let store = PostgresAudit::connect(&url).expect("reconnect again");
+    let run_b = store
+        .create_run(&first.session_id, Some("glm-test"), Some(&run_key))
+        .expect("replayed run");
+    assert_eq!(run_a.run_id, run_b.run_id);
+    assert!(matches!(
+        store.create_run(&first.session_id, Some("another-model"), Some(&run_key)),
+        Err(CreateRunError::IdempotencyConflict)
+    ));
+}
+
+#[test]
+fn concurrent_session_and_run_idempotency_collapses_to_one_row() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = std::sync::Arc::new(PostgresAudit::connect(&url).expect("connect"));
+
+    let tenant = format!("concurrent-{}", Uuid::new_v4());
+    let session_key = format!("concurrent-session-{}", Uuid::new_v4());
+    let workers = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let tenant = tenant.clone();
+            let key = session_key.clone();
+            std::thread::spawn(move || {
+                let mut input = new_session_input(Some(&key));
+                input.tenant = tenant;
+                barrier.wait();
+                store.create_session(&input).expect("concurrent session")
+            })
+        })
+        .collect();
+    let sessions: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    let session_id = sessions[0].session_id;
+    assert!(sessions.iter().all(|s| s.session_id == session_id));
+
+    let mut conflicting = new_session_input(Some(&session_key));
+    conflicting.tenant = tenant.clone();
+    conflicting.product = "different-product".to_owned();
+    assert!(matches!(
+        store.create_session(&conflicting),
+        Err(thalamus_postgres_adapter::CreateSessionError::IdempotencyConflict)
+    ));
+
+    let run_key = format!("concurrent-run-{}", Uuid::new_v4());
+    let workers = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let key = run_key.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store
+                    .create_run(&session_id, Some("glm-test"), Some(&key))
+                    .expect("concurrent run")
+            })
+        })
+        .collect();
+    let runs: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join"))
+        .collect();
+    let run_id = runs[0].run_id;
+    assert!(runs.iter().all(|r| r.run_id == run_id));
+    assert!(matches!(
+        store.create_run(&session_id, Some("other-model"), Some(&run_key)),
+        Err(CreateRunError::IdempotencyConflict)
+    ));
+}
+
+#[test]
+fn legacy_idempotency_keys_migrate_without_cross_source_leak() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    // A throwaway database lets the test apply migrations 0001..0007, insert
+    // rows as the pre-0008 schema wrote them, and then apply 0008 for real.
+    let admin_url = url.split('?').next().unwrap_or(&url);
+    let base = &admin_url[..admin_url.rfind('/').expect("database path")];
+    let database = format!("thalamus_mig_{}", Uuid::new_v4().simple());
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).expect("admin connect");
+    admin
+        .batch_execute(&format!("CREATE DATABASE {database}"))
+        .expect("create temp database");
+    let temp_url = format!("{base}/{database}");
+
+    let result = std::panic::catch_unwind(|| {
+        let mut client =
+            postgres::Client::connect(&temp_url, postgres::NoTls).expect("temp connect");
+        client
+            .batch_execute(
+                "CREATE TABLE schema_migrations (
+                    version text PRIMARY KEY,
+                    applied_at timestamptz NOT NULL DEFAULT now()
+                )",
+            )
+            .expect("migrations table");
+        for (version, sql) in [
+            (
+                "0001_audit_schema",
+                include_str!("../migrations/0001_audit_schema.sql"),
+            ),
+            (
+                "0002_lifecycle_idempotency",
+                include_str!("../migrations/0002_lifecycle_idempotency.sql"),
+            ),
+            (
+                "0003_governed_calls",
+                include_str!("../migrations/0003_governed_calls.sql"),
+            ),
+            (
+                "0004_maintenance_grants",
+                include_str!("../migrations/0004_maintenance_grants.sql"),
+            ),
+            (
+                "0005_governance_idempotency",
+                include_str!("../migrations/0005_governance_idempotency.sql"),
+            ),
+            (
+                "0006_run_ledger",
+                include_str!("../migrations/0006_run_ledger.sql"),
+            ),
+            (
+                "0007_session_attribution",
+                include_str!("../migrations/0007_session_attribution.sql"),
+            ),
+        ] {
+            let mut tx = client.transaction().expect("tx");
+            tx.batch_execute(sql).expect("legacy migration");
+            tx.execute(
+                "INSERT INTO schema_migrations (version) VALUES ($1)",
+                &[&version],
+            )
+            .expect("record migration");
+            tx.commit().expect("commit migration");
+        }
+        let legacy_session = Uuid::new_v4();
+        let legacy_run = Uuid::new_v4();
+        client
+            .execute(
+                "INSERT INTO sessions
+                    (session_id, tenant, product, workflow, principal,
+                     delegation_token_id, governance_mode, idempotency_key)
+                 VALUES ($1, 'rbx', 'kulinaryos', 'coding', 'ldamasio@gmail.com',
+                         'jti-legacy', 'governed_llm_access', 'legacy-key-1')",
+                &[&legacy_session],
+            )
+            .expect("legacy session");
+        client
+            .execute(
+                "INSERT INTO runs
+                    (run_id, session_id, model_alias, idempotency_key)
+                 VALUES ($1, $2, 'glm-test', 'legacy-run-key-1')",
+                &[&legacy_run, &legacy_session],
+            )
+            .expect("legacy run");
+        drop(client);
+
+        let applied = PostgresAudit::run_migrations(&temp_url).expect("apply 0008");
+        assert_eq!(applied, vec!["0008_idempotency_scoping".to_owned()]);
+
+        let mut check =
+            postgres::Client::connect(&temp_url, postgres::NoTls).expect("check connect");
+        let (source, _fingerprint): (String, Option<String>) = {
+            let row = check
+                .query_one(
+                    "SELECT source_system, idempotency_fingerprint FROM sessions
+                     WHERE session_id = $1",
+                    &[&legacy_session],
+                )
+                .expect("legacy row");
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(source, "", "legacy rows keep unknown source_system");
+        drop(check);
+
+        let store = PostgresAudit::connect(&temp_url).expect("store connect");
+        assert!(store.get_session(&legacy_session).expect("get").is_some());
+
+        // Same unknown-source caller replays the legacy session.
+        let mut legacy_replay = new_session_input(Some("legacy-key-1"));
+        legacy_replay.tenant = "rbx".to_owned();
+        legacy_replay.source_system = String::new();
+        legacy_replay.delegation_token_id = Some("jti-legacy".to_owned());
+        let replayed = store.create_session(&legacy_replay).expect("legacy replay");
+        assert_eq!(replayed.session_id, legacy_session);
+
+        // A new verified client app using the same key must get its own
+        // session, never inherit the unknown legacy owner's session.
+        let mut scoped = new_session_input(Some("legacy-key-1"));
+        scoped.tenant = "rbx".to_owned();
+        scoped.source_system = "rbx-agent-bridge".to_owned();
+        let fresh = store.create_session(&scoped).expect("scoped session");
+        assert_ne!(fresh.session_id, legacy_session);
+
+        // Legacy run key remains replayable under its owning session.
+        let run_replay = store
+            .create_run(&legacy_session, Some("glm-test"), Some("legacy-run-key-1"))
+            .expect("legacy run replay");
+        assert_eq!(run_replay.run_id, legacy_run);
+        drop(store);
+    });
+
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
+        .expect("drop temp database");
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}

@@ -137,7 +137,6 @@ impl PostgresAudit {
                     &input.product,
                     &input.workflow,
                     input.principal.as_deref(),
-                    input.delegation_token_id.as_deref(),
                     &input.governance_mode,
                     input.repository.as_deref(),
                     input.branch.as_deref(),

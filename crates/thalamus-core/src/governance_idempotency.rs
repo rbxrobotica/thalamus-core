@@ -20,9 +20,15 @@ pub const SESSION_CREATION_FINGERPRINT_SCHEMA: &str = "rbx.session_creation_fing
 pub const RUN_CREATION_FINGERPRINT_SCHEMA: &str = "rbx.run_creation_fingerprint.v1";
 
 /// Identity of a `POST /rbx/v1/sessions` request for idempotent replay.
-/// Scoped by `(tenant, source_system, idempotency_key)`; every field that
-/// changes the created session participates, so reusing a key for a different
-/// session shape is a conflict rather than a silent replay of the wrong row.
+/// Scoped by `(tenant, source_system, idempotency_key)`; every durable field
+/// that changes the created session participates, so reusing a key for a
+/// different session shape is a conflict rather than a silent replay of the
+/// wrong row.
+///
+/// `delegation_token_id` is deliberately excluded: it identifies one
+/// short-lived credential, not the logical session. A Bridge that restarts
+/// and mints a fresh token for the same verified principal and client app
+/// must still replay its deterministic session key instead of conflicting.
 #[derive(Serialize)]
 pub struct SessionCreationFingerprint<'a> {
     pub schema_version: &'static str,
@@ -31,7 +37,6 @@ pub struct SessionCreationFingerprint<'a> {
     pub product: &'a str,
     pub workflow: &'a str,
     pub principal: Option<&'a str>,
-    pub delegation_token_id: Option<&'a str>,
     pub governance_mode: &'a str,
     pub repository: Option<&'a str>,
     pub branch: Option<&'a str>,
@@ -45,7 +50,6 @@ impl<'a> SessionCreationFingerprint<'a> {
         product: &'a str,
         workflow: &'a str,
         principal: Option<&'a str>,
-        delegation_token_id: Option<&'a str>,
         governance_mode: &'a str,
         repository: Option<&'a str>,
         branch: Option<&'a str>,
@@ -57,7 +61,6 @@ impl<'a> SessionCreationFingerprint<'a> {
             product,
             workflow,
             principal,
-            delegation_token_id,
             governance_mode,
             repository,
             branch,
