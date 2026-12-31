@@ -48,7 +48,8 @@ renew a lease forever. If finalization loses the fence to a prior
 (or a terminal stream error event) instead of success, and no completed usage
 is recorded against the run. If the server crashes before finalize, the run is
 never automatically re-executed. Startup recovery (and lazy recovery on retry,
-plus the daily maintenance job) marks leases older than
+plus the `thalamus-maintenance` CronJob in `rbx-infra`, which runs daily)
+marks leases older than
 `THALAMUS_STALE_RUN_SECONDS` (default 900 s) as terminal
 `execution_state = 'outcome_unknown'`, `status = 'failed'`, metadata
 `backend_error = 'execution_interrupted'`, `outcome_unknown = true`. A later
