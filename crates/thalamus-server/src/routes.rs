@@ -2090,6 +2090,14 @@ pub async fn rbx_create_session(
             return typed_error(StatusCode::BAD_REQUEST, "invalid_request", &detail, false)
         }
     };
+    if req.idempotency_key.is_some() && caller.client_app_id.is_none() {
+        return typed_error(
+            StatusCode::BAD_REQUEST,
+            "idempotency_requires_client_app_id",
+            "idempotency_key requires a credential with a client_app_id",
+            false,
+        );
+    }
     let input = crate::ports::sessions::NewSession {
         tenant: req.tenant,
         product: req.product,
@@ -2099,24 +2107,33 @@ pub async fn rbx_create_session(
         governance_mode: req.governance_mode,
         repository,
         branch,
+        source_system: caller.client_app_id.clone().unwrap_or_default(),
         idempotency_key: req.idempotency_key,
     };
-    match state.session_store.create_session(&input) {
-        Ok(record) => {
-            emit_lifecycle(
-                &state,
-                &record.session_id,
-                "session",
-                &record.session_id,
-                "session_created",
-                record.principal.as_deref(),
-            );
+    match state.session_store.create_session_outcome(&input) {
+        Ok((record, replayed)) => {
+            if !replayed {
+                emit_lifecycle(
+                    &state,
+                    &record.session_id,
+                    "session",
+                    &record.session_id,
+                    "session_created",
+                    record.principal.as_deref(),
+                );
+            }
             if let Some(resp) = durable_audit_guard(&state) {
                 return resp;
             }
             (StatusCode::CREATED, Json(record)).into_response()
         }
-        Err(err) => store_error(&err),
+        Err(crate::ports::sessions::CreateSessionError::IdempotencyConflict) => typed_error(
+            StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "idempotency_key was reused with a different request",
+            false,
+        ),
+        Err(crate::ports::sessions::CreateSessionError::Store(err)) => store_error(&err),
     }
 }
 
@@ -2223,20 +2240,22 @@ pub async fn rbx_create_run(
         return invalid_id("session");
     };
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    match state.session_store.create_run(
+    match state.session_store.create_run_outcome(
         &session_id,
         req.model_alias.as_deref(),
         req.idempotency_key.as_deref(),
     ) {
-        Ok(record) => {
-            emit_lifecycle(
-                &state,
-                &session_id,
-                "run",
-                &record.run_id,
-                "run_created",
-                caller.subject.as_deref(),
-            );
+        Ok((record, replayed)) => {
+            if !replayed {
+                emit_lifecycle(
+                    &state,
+                    &session_id,
+                    "run",
+                    &record.run_id,
+                    "run_created",
+                    caller.subject.as_deref(),
+                );
+            }
             if let Some(resp) = durable_audit_guard(&state) {
                 return resp;
             }
@@ -2278,6 +2297,12 @@ pub async fn rbx_create_run(
                 false,
             )
         }
+        Err(crate::ports::sessions::CreateRunError::IdempotencyConflict) => typed_error(
+            StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "idempotency_key was reused with a different request",
+            false,
+        ),
         Err(crate::ports::sessions::CreateRunError::BudgetExceeded {
             scope_type,
             scope_ref,

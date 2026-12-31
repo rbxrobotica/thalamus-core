@@ -9,8 +9,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use thalamus_core::{
-    ApprovalFingerprint, BudgetLine, RecordOutcome, RunRecord, RunStatus, SessionLimits,
-    SessionRecord, SessionStatus, ToolDecisionFingerprint,
+    ApprovalFingerprint, BudgetLine, RecordOutcome, RunCreationFingerprint, RunRecord, RunStatus,
+    SessionCreationFingerprint, SessionLimits, SessionRecord, SessionStatus,
+    ToolDecisionFingerprint,
 };
 
 /// Input for session creation (principal/token come from the verified caller,
@@ -28,7 +29,20 @@ pub struct NewSession {
     /// by the credential (migration 0007).
     pub repository: Option<String>,
     pub branch: Option<String>,
+    /// Verified caller client_app_id used to scope idempotency keys.
+    pub source_system: String,
     pub idempotency_key: Option<String>,
+}
+
+/// Why session creation was refused.
+#[derive(Debug)]
+pub enum CreateSessionError {
+    /// A replay of `idempotency_key` whose fingerprint does not match the
+    /// original request.
+    IdempotencyConflict,
+    /// Constructed by the durable store glue only.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Store(String),
 }
 
 /// Why a run was refused.
@@ -36,6 +50,7 @@ pub struct NewSession {
 pub enum CreateRunError {
     UnknownSession,
     SessionClosed,
+    IdempotencyConflict,
     BudgetExceeded {
         scope_type: String,
         scope_ref: String,
@@ -125,14 +140,40 @@ pub struct EvidenceInput {
 }
 
 pub trait SessionStore: Send + Sync {
-    fn create_session(&self, input: &NewSession) -> Result<SessionRecord, String>;
+    /// Create or replay a session; the boolean is `true` only for an
+    /// idempotent replay so callers do not emit duplicate lifecycle events.
+    fn create_session_outcome(
+        &self,
+        input: &NewSession,
+    ) -> Result<(SessionRecord, bool), CreateSessionError>;
+    #[allow(
+        dead_code,
+        reason = "convenience wrapper for callers that only need the record"
+    )]
+    fn create_session(&self, input: &NewSession) -> Result<SessionRecord, CreateSessionError> {
+        self.create_session_outcome(input).map(|(record, _)| record)
+    }
     fn close_session(&self, id: &Uuid) -> Result<Option<SessionRecord>, String>;
+    /// Create or replay a run; the boolean is `true` only for a replay.
+    fn create_run_outcome(
+        &self,
+        session_id: &Uuid,
+        model_alias: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<(RunRecord, bool), CreateRunError>;
+    #[allow(
+        dead_code,
+        reason = "convenience wrapper for callers that only need the record"
+    )]
     fn create_run(
         &self,
         session_id: &Uuid,
         model_alias: Option<&str>,
         idempotency_key: Option<&str>,
-    ) -> Result<RunRecord, CreateRunError>;
+    ) -> Result<RunRecord, CreateRunError> {
+        self.create_run_outcome(session_id, model_alias, idempotency_key)
+            .map(|(record, _)| record)
+    }
     fn cancel_run(&self, run_id: &Uuid) -> Result<Option<RunRecord>, String>;
     fn session_limits(&self, id: &Uuid) -> Result<Option<SessionLimits>, String>;
     /// Record a tool decision. Refused with `UnknownSession` when the
@@ -179,8 +220,10 @@ pub type SharedSessionStore = Arc<dyn SessionStore + Send + Sync>;
 struct MemState {
     sessions: HashMap<Uuid, SessionRecord>,
     runs: HashMap<Uuid, RunRecord>,
-    session_idempotency: HashMap<String, Uuid>,
-    run_idempotency: HashMap<String, Uuid>,
+    /// (tenant, source_system, idempotency_key) -> (session_id, fingerprint)
+    session_idempotency: HashMap<(String, String, String), (Uuid, String)>,
+    /// (session_id, idempotency_key) -> (run_id, fingerprint)
+    run_idempotency: HashMap<(Uuid, String), (Uuid, String)>,
     budgets: Vec<MemBudget>,
     tool_decisions: Vec<(Uuid, String)>,
     /// (tenant, source_system, idempotency_key) -> (invocation_id, fingerprint)
@@ -255,11 +298,37 @@ fn governing<'a>(
 }
 
 impl SessionStore for InMemorySessionStore {
-    fn create_session(&self, input: &NewSession) -> Result<SessionRecord, String> {
+    fn create_session_outcome(
+        &self,
+        input: &NewSession,
+    ) -> Result<(SessionRecord, bool), CreateSessionError> {
         let mut state = self.state.lock().unwrap();
-        if let Some(key) = &input.idempotency_key {
-            if let Some(existing) = state.session_idempotency.get(key) {
-                return Ok(state.sessions[existing].clone());
+        let fingerprint = input.idempotency_key.as_ref().map(|_| {
+            SessionCreationFingerprint::new(
+                &input.tenant,
+                &input.source_system,
+                &input.product,
+                &input.workflow,
+                input.principal.as_deref(),
+                &input.governance_mode,
+                input.repository.as_deref(),
+                input.branch.as_deref(),
+            )
+            .hash_hex()
+        });
+        if let (Some(key), Some(fingerprint)) = (&input.idempotency_key, &fingerprint) {
+            let map_key = (
+                input.tenant.clone(),
+                input.source_system.clone(),
+                key.clone(),
+            );
+            if let Some((existing_id, existing_fingerprint)) =
+                state.session_idempotency.get(&map_key)
+            {
+                if existing_fingerprint != fingerprint {
+                    return Err(CreateSessionError::IdempotencyConflict);
+                }
+                return Ok((state.sessions[existing_id].clone(), true));
             }
         }
         let now = OffsetDateTime::now_utc();
@@ -278,13 +347,18 @@ impl SessionStore for InMemorySessionStore {
             created_at: now,
             updated_at: now,
         };
-        if let Some(key) = &input.idempotency_key {
+        if let (Some(key), Some(fingerprint)) = (&input.idempotency_key, &fingerprint) {
+            let map_key = (
+                input.tenant.clone(),
+                input.source_system.clone(),
+                key.clone(),
+            );
             state
                 .session_idempotency
-                .insert(key.clone(), record.session_id);
+                .insert(map_key, (record.session_id, fingerprint.clone()));
         }
         state.sessions.insert(record.session_id, record.clone());
-        Ok(record)
+        Ok((record, false))
     }
 
     fn close_session(&self, id: &Uuid) -> Result<Option<SessionRecord>, String> {
@@ -296,16 +370,22 @@ impl SessionStore for InMemorySessionStore {
         }))
     }
 
-    fn create_run(
+    fn create_run_outcome(
         &self,
         session_id: &Uuid,
         model_alias: Option<&str>,
         idempotency_key: Option<&str>,
-    ) -> Result<RunRecord, CreateRunError> {
+    ) -> Result<(RunRecord, bool), CreateRunError> {
         let mut state = self.state.lock().unwrap();
-        if let Some(key) = idempotency_key {
-            if let Some(existing) = state.run_idempotency.get(key) {
-                return Ok(state.runs[existing].clone());
+        let fingerprint = idempotency_key
+            .map(|_| RunCreationFingerprint::new(*session_id, model_alias).hash_hex());
+        if let (Some(key), Some(fingerprint)) = (idempotency_key, &fingerprint) {
+            let map_key = (*session_id, key.to_owned());
+            if let Some((existing_id, existing_fingerprint)) = state.run_idempotency.get(&map_key) {
+                if existing_fingerprint != fingerprint {
+                    return Err(CreateRunError::IdempotencyConflict);
+                }
+                return Ok((state.runs[existing_id].clone(), true));
             }
         }
         let session = state
@@ -336,11 +416,14 @@ impl SessionStore for InMemorySessionStore {
             finished_at: None,
             metadata: serde_json::json!({}),
         };
-        if let Some(key) = idempotency_key {
-            state.run_idempotency.insert(key.to_owned(), record.run_id);
+        if let (Some(key), Some(fingerprint)) = (idempotency_key, &fingerprint) {
+            state.run_idempotency.insert(
+                (*session_id, key.to_owned()),
+                (record.run_id, fingerprint.clone()),
+            );
         }
         state.runs.insert(record.run_id, record.clone());
-        Ok(record)
+        Ok((record, false))
     }
 
     fn cancel_run(&self, run_id: &Uuid) -> Result<Option<RunRecord>, String> {
@@ -565,8 +648,11 @@ impl SessionStore for InMemorySessionStore {
 
 #[cfg(feature = "postgres")]
 impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
-    fn create_session(&self, input: &NewSession) -> Result<SessionRecord, String> {
-        thalamus_postgres_adapter::PostgresAudit::create_session(
+    fn create_session_outcome(
+        &self,
+        input: &NewSession,
+    ) -> Result<(SessionRecord, bool), CreateSessionError> {
+        thalamus_postgres_adapter::PostgresAudit::create_session_outcome(
             self,
             &thalamus_postgres_adapter::NewSessionInput {
                 tenant: input.tenant.clone(),
@@ -577,23 +663,31 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
                 governance_mode: input.governance_mode.clone(),
                 repository: input.repository.clone(),
                 branch: input.branch.clone(),
+                source_system: input.source_system.clone(),
                 idempotency_key: input.idempotency_key.clone(),
             },
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            thalamus_postgres_adapter::CreateSessionError::IdempotencyConflict => {
+                CreateSessionError::IdempotencyConflict
+            }
+            thalamus_postgres_adapter::CreateSessionError::Store(err) => {
+                CreateSessionError::Store(err.to_string())
+            }
+        })
     }
 
     fn close_session(&self, id: &Uuid) -> Result<Option<SessionRecord>, String> {
         thalamus_postgres_adapter::PostgresAudit::close_session(self, id).map_err(|e| e.to_string())
     }
 
-    fn create_run(
+    fn create_run_outcome(
         &self,
         session_id: &Uuid,
         model_alias: Option<&str>,
         idempotency_key: Option<&str>,
-    ) -> Result<RunRecord, CreateRunError> {
-        thalamus_postgres_adapter::PostgresAudit::create_run(
+    ) -> Result<(RunRecord, bool), CreateRunError> {
+        thalamus_postgres_adapter::PostgresAudit::create_run_outcome(
             self,
             session_id,
             model_alias,
@@ -605,6 +699,9 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
             }
             thalamus_postgres_adapter::CreateRunError::SessionClosed => {
                 CreateRunError::SessionClosed
+            }
+            thalamus_postgres_adapter::CreateRunError::IdempotencyConflict => {
+                CreateRunError::IdempotencyConflict
             }
             thalamus_postgres_adapter::CreateRunError::BudgetExceeded {
                 scope_type,
