@@ -55,3 +55,7 @@ usage/billing evidence is reconciled.
   metadata; the desktop gateway ledger has attempt-level reservations and
   monitored cost, but no consolidated billing reconciliation yet.
 - Cross-node transactional coordination; see the rbx-infra HA assessment.
+- Per-run price-book version/unit-price snapshot: current `run_ledger` records
+  the measured cost but not the exact price-book snapshot/version used at
+  finalize time; preserve that in run metadata before monetary budgets or
+  billing reconciliation are enabled.

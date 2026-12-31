@@ -807,12 +807,18 @@ impl PostgresAudit {
     ) -> Result<(), AuditStoreError> {
         off_runtime(|| {
             let mut conn = self.pool.get()?;
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE runs SET status = $2, execution_state = 'executed',
                         finished_at = now(), metadata = metadata || $3
-                 WHERE run_id = $1",
+                 WHERE run_id = $1
+                   AND execution_state IN ('pending', 'executing')",
                 &[run_id, &final_status, outcome],
             )?;
+            if updated == 0 {
+                return Err(AuditStoreError::StateConflict(
+                    "run was already finalized or recovered as outcome_unknown".to_owned(),
+                ));
+            }
             Ok(())
         })
     }

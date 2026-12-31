@@ -637,6 +637,12 @@ impl SessionStore for InMemorySessionStore {
     ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if let Some(run) = state.runs.get_mut(run_id) {
+            if !matches!(
+                run.execution_state.as_str(),
+                thalamus_core::RUN_EXECUTION_PENDING | thalamus_core::RUN_EXECUTION_EXECUTING
+            ) {
+                return Err("run was already finalized or recovered as outcome_unknown".to_owned());
+            }
             run.status = match final_status {
                 "completed" => RunStatus::Completed,
                 "cancelled" => RunStatus::Cancelled,

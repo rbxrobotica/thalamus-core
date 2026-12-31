@@ -90,6 +90,8 @@ pub enum AuditStoreError {
     Pool(#[from] r2d2::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("state conflict: {0}")]
+    StateConflict(String),
 }
 
 /// Pre-call record recovered from the durable store.

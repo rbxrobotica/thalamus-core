@@ -1128,6 +1128,22 @@ fn stale_executing_run_recovers_as_outcome_unknown_without_reexecution() {
         store.claim_run_execution(&run.run_id),
         Err(ClaimRunError::OutcomeUnknown)
     ));
+    // A late finalize from the paused original instance must not overwrite
+    // the recovered outcome_unknown with a completed status/cost.
+    assert!(store
+        .finish_run_execution(
+            &run.run_id,
+            "completed",
+            &serde_json::json!({"audit_id": "late", "cost_micros": 999}),
+        )
+        .is_err());
+    let still_unknown = store
+        .run_with_session(&run.run_id)
+        .expect("lookup")
+        .expect("run exists")
+        .0;
+    assert_eq!(still_unknown.execution_state, "outcome_unknown");
+    assert_eq!(still_unknown.status, RunStatus::Failed);
     let ledger = client
         .query_one(
             "SELECT status, execution_state, outcome_unknown, backend_error,

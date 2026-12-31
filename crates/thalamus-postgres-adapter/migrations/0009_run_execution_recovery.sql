@@ -6,13 +6,14 @@
 --
 -- Record when the claim was made so a controlled recovery can mark stale
 -- interrupted executions as `outcome_unknown` without ever redispatching an
--- inference that may already have been billed. Rows claimed before this
--- migration fall back to started_at in the recovery predicate.
+-- inference that may already have been billed. Rows already `executing` at
+-- migration time had no recorded claim time; give them a full grace window
+-- from the migration rather than treating old started_at as immediately stale.
 
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_claimed_at timestamptz;
 
 UPDATE runs
-SET execution_claimed_at = started_at
+SET execution_claimed_at = now()
 WHERE execution_state = 'executing' AND execution_claimed_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS runs_executing_claimed_idx
