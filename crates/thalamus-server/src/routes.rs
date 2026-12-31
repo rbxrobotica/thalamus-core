@@ -2893,10 +2893,20 @@ fn prepare_run_call(
             .unwrap_or(run_record.started_at);
         let cutoff = time::OffsetDateTime::now_utc() - time::Duration::seconds(stale_after);
         if claimed_at < cutoff {
-            state
+            if let Some(recovered) = state
                 .session_store
                 .recover_stale_run_execution(&run_id, stale_after)
-                .map_err(|e| store_error(&e))?;
+                .map_err(|e| store_error(&e))?
+            {
+                emit_lifecycle(
+                    state,
+                    &recovered.session_id,
+                    "run",
+                    &recovered.run_id,
+                    "run_outcome_unknown",
+                    caller_subject,
+                );
+            }
         }
     }
 
@@ -3117,7 +3127,7 @@ fn finalize_run_call(
     state: &Arc<AppState>,
     prepared: &PreparedRunCall,
     execution: &Result<thalamus_core::BackendExecution, thalamus_core::BackendCallError>,
-) -> Option<thalamus_core::PostCallResult> {
+) -> Result<Option<thalamus_core::PostCallResult>, String> {
     let audit_id = prepared.outcome.audit_id.0.to_string();
     match execution {
         Ok(exec) => {
@@ -3150,6 +3160,15 @@ fn finalize_run_call(
                 &outcome_meta,
             ) {
                 tracing::error!(run_id = %prepared.run_id, error = %crate::redact::redact(&err), "failed to finalize run");
+                emit_lifecycle(
+                    state,
+                    &prepared.session.session_id,
+                    "call",
+                    &prepared.outcome.audit_id.0,
+                    "call_outcome_unknown",
+                    prepared.session.principal.as_deref(),
+                );
+                return Err(err);
             }
             if let Some(tokens) = exec.usage.total_tokens {
                 if let Err(err) = state
@@ -3171,7 +3190,7 @@ fn finalize_run_call(
                 "call_completed",
                 prepared.session.principal.as_deref(),
             );
-            Some(post_result)
+            Ok(Some(post_result))
         }
         Err(err) => {
             let cancelled = matches!(err, thalamus_core::BackendCallError::Cancelled { .. });
@@ -3203,6 +3222,15 @@ fn finalize_run_call(
                 &outcome_meta,
             ) {
                 tracing::error!(run_id = %prepared.run_id, error = %crate::redact::redact(&store_err), "failed to finalize run");
+                emit_lifecycle(
+                    state,
+                    &prepared.session.session_id,
+                    "call",
+                    &prepared.outcome.audit_id.0,
+                    "call_outcome_unknown",
+                    prepared.session.principal.as_deref(),
+                );
+                return Err(store_err);
             }
             if let Some(tokens) = partial_usage.as_ref().and_then(|u| u.total_tokens) {
                 let _ = state
@@ -3221,7 +3249,7 @@ fn finalize_run_call(
                 },
                 prepared.session.principal.as_deref(),
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -3256,21 +3284,42 @@ fn run_lease_heartbeat_interval(
     std::time::Duration::from_secs(secs as u64)
 }
 
-fn start_run_lease_heartbeat(state: Arc<AppState>, run_id: Uuid) -> RunLeaseHeartbeat {
+/// Extra time after the policy/provider deadline during which a heartbeat may
+/// still renew the lease while the backend adapter unwinds a timeout.
+const RUN_LEASE_DEADLINE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn run_lease_max_age(timeout_ms: u64) -> Option<std::time::Duration> {
+    (timeout_ms > 0).then(|| {
+        std::time::Duration::from_millis(timeout_ms).saturating_add(RUN_LEASE_DEADLINE_GRACE)
+    })
+}
+
+fn start_run_lease_heartbeat(
+    state: Arc<AppState>,
+    run_id: Uuid,
+    timeout_ms: u64,
+) -> RunLeaseHeartbeat {
     let interval = run_lease_heartbeat_interval(
         crate::config::stale_run_seconds(),
         crate::config::run_heartbeat_seconds(),
     );
-    start_run_lease_heartbeat_for(state.session_store.clone(), run_id, interval)
+    start_run_lease_heartbeat_for(
+        state.session_store.clone(),
+        run_id,
+        interval,
+        run_lease_max_age(timeout_ms),
+    )
 }
 
 fn start_run_lease_heartbeat_for(
     store: crate::ports::sessions::SharedSessionStore,
     run_id: Uuid,
     interval: std::time::Duration,
+    max_age: Option<std::time::Duration>,
 ) -> RunLeaseHeartbeat {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick; the claim timestamp is already fresh.
@@ -3279,6 +3328,13 @@ fn start_run_lease_heartbeat_for(
             tokio::select! {
                 _ = &mut cancel_rx => break,
                 _ = ticker.tick() => {
+                    if max_age.is_some_and(|max| started.elapsed() >= max) {
+                        tracing::warn!(
+                            %run_id,
+                            "run lease heartbeat stopped after execution deadline plus grace; run may recover as outcome_unknown"
+                        );
+                        break;
+                    }
                     let store = store.clone();
                     let id = run_id;
                     match tokio::task::spawn_blocking(move || {
@@ -3332,7 +3388,11 @@ pub async fn rbx_run_call(
         }
     };
 
-    let heartbeat = start_run_lease_heartbeat(Arc::clone(&state), prepared.run_id);
+    let heartbeat = start_run_lease_heartbeat(
+        Arc::clone(&state),
+        prepared.run_id,
+        prepared.route.timeout_ms,
+    );
     let route = prepared.route.clone();
     let cancel = thalamus_core::CancelToken::new();
     let execution =
@@ -3351,11 +3411,30 @@ pub async fn rbx_run_call(
 
     let post_result = finalize_run_call(&state, &prepared, &execution);
     drop(heartbeat);
+    let audit_id = prepared.outcome.audit_id.0.to_string();
+    let post_result = match post_result {
+        Ok(post_result) => post_result,
+        Err(err) => {
+            tracing::error!(
+                audit_id = %audit_id,
+                error = %crate::redact::redact(&err),
+                "run execution could not be finalized durably"
+            );
+            if let Some(resp) = durable_audit_guard(&state) {
+                return resp;
+            }
+            return run_call_refusal(
+                StatusCode::CONFLICT,
+                "run_outcome_unknown",
+                "run execution could not be finalized durably; do not retry this run",
+                Some(&audit_id),
+            );
+        }
+    };
     if let Some(resp) = durable_audit_guard(&state) {
         return resp;
     }
 
-    let audit_id = prepared.outcome.audit_id.0.to_string();
     match execution {
         Ok(exec) => {
             let post = post_result.expect("post_call ran on success");
@@ -3459,7 +3538,11 @@ pub async fn rbx_run_call_stream(
     tokio::spawn(async move {
         let audit_id = prepared.outcome.audit_id.0.to_string();
         // Held for the lifetime of the stream task; aborts renewal on every exit path.
-        let _heartbeat = start_run_lease_heartbeat(Arc::clone(&state_task), prepared.run_id);
+        let _heartbeat = start_run_lease_heartbeat(
+            Arc::clone(&state_task),
+            prepared.run_id,
+            prepared.route.timeout_ms,
+        );
         // Monotonic per-stream sequence: decision=1, then chunks, then the
         // terminal event. Dedup/ordering key on the wire is run_id+event_seq.
         let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -3481,7 +3564,7 @@ pub async fn rbx_run_call_stream(
             let execution = Err(thalamus_core::BackendCallError::Cancelled {
                 partial_usage: thalamus_core::BackendUsage::default(),
             });
-            finalize_run_call(&state_task, &prepared, &execution);
+            let _ = finalize_run_call(&state_task, &prepared, &execution);
             return;
         }
 
@@ -3527,6 +3610,29 @@ pub async fn rbx_run_call_stream(
         };
 
         let post_result = finalize_run_call(&state_task, &prepared, &execution);
+        let post_result = match post_result {
+            Ok(post_result) => post_result,
+            Err(err) => {
+                tracing::error!(
+                    audit_id = %audit_id,
+                    error = %crate::redact::redact(&err),
+                    "stream execution could not be finalized durably"
+                );
+                let _ = tx
+                    .send(envelope_event(
+                        "error",
+                        seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                        serde_json::json!({
+                            "code": "RUN_OUTCOME_UNKNOWN",
+                            "message": "run execution could not be finalized durably; do not retry this run",
+                            "audit_id": audit_id,
+                            "run_id": prepared.run_id,
+                        }),
+                    ))
+                    .await;
+                return;
+            }
+        };
         match execution {
             Ok(exec) => {
                 let post = post_result.expect("post_call ran on success");
@@ -3650,6 +3756,11 @@ mod run_lease_heartbeat_tests {
             run_lease_heartbeat_interval(1, 1),
             std::time::Duration::from_secs(1)
         );
+        assert_eq!(
+            run_lease_max_age(300_000),
+            Some(std::time::Duration::from_secs(600))
+        );
+        assert_eq!(run_lease_max_age(0), None);
     }
 
     #[tokio::test]
@@ -3667,6 +3778,7 @@ mod run_lease_heartbeat_tests {
             store_for_heartbeat,
             run.run_id,
             std::time::Duration::from_millis(50),
+            None,
         );
         // Longer than the 1 s stale threshold in recover_stale_run_executions;
         // without a heartbeat this run would be recovered as outcome_unknown.

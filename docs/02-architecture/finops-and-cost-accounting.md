@@ -41,9 +41,14 @@ calls), the server renews `execution_claimed_at` as a lease heartbeat every
 stale window). A live execution is therefore not swept just because it exceeds
 15 minutes; only a process that stops renewing becomes recoverable. The
 provider/policy `max_latency_ms` remains the execution deadline enforced by the
-backend adapter. If the server crashes before finalize, the run is never
-automatically re-executed. Startup recovery (and lazy recovery on retry, plus
-the daily maintenance job) marks leases older than
+backend adapter; heartbeat renewal stops after that deadline plus a 300 s
+unwind grace (unless `max_latency_ms` is zero), so a hanging backend cannot
+renew a lease forever. If finalization loses the fence to a prior
+`outcome_unknown` recovery, the call returns HTTP 409 `run_outcome_unknown`
+(or a terminal stream error event) instead of success, and no completed usage
+is recorded against the run. If the server crashes before finalize, the run is
+never automatically re-executed. Startup recovery (and lazy recovery on retry,
+plus the daily maintenance job) marks leases older than
 `THALAMUS_STALE_RUN_SECONDS` (default 900 s) as terminal
 `execution_state = 'outcome_unknown'`, `status = 'failed'`, metadata
 `backend_error = 'execution_interrupted'`, `outcome_unknown = true`. A later
