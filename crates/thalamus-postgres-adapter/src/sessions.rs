@@ -860,6 +860,42 @@ impl PostgresAudit {
             Ok(recovered)
         })
     }
+
+    /// Scoped variant for the lazy retry path; only `run_id` can transition.
+    pub fn recover_stale_run_execution(
+        &self,
+        run_id: &Uuid,
+        stale_after_seconds: i64,
+    ) -> Result<Option<RunRecord>, AuditStoreError> {
+        let stale_after_seconds = stale_after_seconds.max(1);
+        off_runtime(|| {
+            let mut conn = self.pool.get()?;
+            let mut tx = conn.transaction()?;
+            let row = tx
+                .query_opt(
+                    "UPDATE runs
+                     SET status = 'failed',
+                         execution_state = 'outcome_unknown',
+                         finished_at = now(),
+                         metadata = metadata || jsonb_build_object(
+                             'backend_error', 'execution_interrupted',
+                             'outcome_unknown', true)
+                     WHERE run_id = $2
+                       AND execution_state = 'executing'
+                       AND COALESCE(execution_claimed_at, started_at)
+                           < now() - ($1::bigint * interval '1 second')
+                     RETURNING run_id",
+                    &[&stale_after_seconds, &run_id],
+                )
+                .map_err(AuditStoreError::from)?;
+            let recovered = match row {
+                Some(row) => run_by_id(&mut tx, &row.get(0)).map_err(AuditStoreError::from)?,
+                None => None,
+            };
+            tx.commit().map_err(AuditStoreError::from)?;
+            Ok(recovered)
+        })
+    }
 }
 
 fn session_by_id(

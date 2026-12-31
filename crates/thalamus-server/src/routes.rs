@@ -2895,7 +2895,7 @@ fn prepare_run_call(
         if claimed_at < cutoff {
             state
                 .session_store
-                .recover_stale_run_executions(stale_after)
+                .recover_stale_run_execution(&run_id, stale_after)
                 .map_err(|e| store_error(&e))?;
         }
     }

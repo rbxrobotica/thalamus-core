@@ -219,6 +219,13 @@ pub trait SessionStore: Send + Sync {
         &self,
         stale_after_seconds: i64,
     ) -> Result<Vec<RunRecord>, String>;
+    /// Scoped recovery used by the lazy retry path: only the target run can
+    /// transition, never an unrelated long-running call elsewhere.
+    fn recover_stale_run_execution(
+        &self,
+        run_id: &Uuid,
+        stale_after_seconds: i64,
+    ) -> Result<Option<RunRecord>, String>;
     /// Add consumed tokens to every budget governing this session.
     fn record_usage(&self, session_id: &Uuid, tokens: i64) -> Result<(), String>;
 }
@@ -287,6 +294,43 @@ impl InMemorySessionStore {
             max_tokens,
             consumed_tokens,
         });
+    }
+
+    fn recover_stale(
+        &self,
+        only: Option<Uuid>,
+        stale_after_seconds: i64,
+    ) -> Result<Vec<RunRecord>, String> {
+        let stale_after = stale_after_seconds.max(1);
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(stale_after);
+        let mut state = self.state.lock().unwrap();
+        let ids: Vec<Uuid> = state
+            .runs
+            .values()
+            .filter(|run| {
+                only.is_none_or(|id| run.run_id == id)
+                    && run.execution_state == thalamus_core::RUN_EXECUTION_EXECUTING
+                    && run.execution_claimed_at.unwrap_or(run.started_at) < cutoff
+            })
+            .map(|run| run.run_id)
+            .collect();
+        let mut recovered = Vec::new();
+        for id in ids {
+            if let Some(run) = state.runs.get_mut(&id) {
+                run.status = RunStatus::Failed;
+                run.execution_state = thalamus_core::RUN_EXECUTION_OUTCOME_UNKNOWN.to_owned();
+                run.finished_at = Some(OffsetDateTime::now_utc());
+                if let Some(meta) = run.metadata.as_object_mut() {
+                    meta.insert(
+                        "backend_error".to_owned(),
+                        serde_json::json!("execution_interrupted"),
+                    );
+                    meta.insert("outcome_unknown".to_owned(), serde_json::json!(true));
+                }
+                recovered.push(run.clone());
+            }
+        }
+        Ok(recovered)
     }
 }
 
@@ -598,35 +642,18 @@ impl SessionStore for InMemorySessionStore {
         &self,
         stale_after_seconds: i64,
     ) -> Result<Vec<RunRecord>, String> {
-        let stale_after = stale_after_seconds.max(1);
-        let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(stale_after);
-        let mut state = self.state.lock().unwrap();
-        let ids: Vec<Uuid> = state
-            .runs
-            .values()
-            .filter(|run| {
-                run.execution_state == thalamus_core::RUN_EXECUTION_EXECUTING
-                    && run.execution_claimed_at.unwrap_or(run.started_at) < cutoff
-            })
-            .map(|run| run.run_id)
-            .collect();
-        let mut recovered = Vec::new();
-        for id in ids {
-            if let Some(run) = state.runs.get_mut(&id) {
-                run.status = RunStatus::Failed;
-                run.execution_state = thalamus_core::RUN_EXECUTION_OUTCOME_UNKNOWN.to_owned();
-                run.finished_at = Some(OffsetDateTime::now_utc());
-                if let Some(meta) = run.metadata.as_object_mut() {
-                    meta.insert(
-                        "backend_error".to_owned(),
-                        serde_json::json!("execution_interrupted"),
-                    );
-                    meta.insert("outcome_unknown".to_owned(), serde_json::json!(true));
-                }
-                recovered.push(run.clone());
-            }
-        }
-        Ok(recovered)
+        self.recover_stale(None, stale_after_seconds)
+    }
+
+    fn recover_stale_run_execution(
+        &self,
+        run_id: &Uuid,
+        stale_after_seconds: i64,
+    ) -> Result<Option<RunRecord>, String> {
+        Ok(self
+            .recover_stale(Some(*run_id), stale_after_seconds)?
+            .into_iter()
+            .next())
     }
 
     fn finish_run_execution(
@@ -913,6 +940,19 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
     ) -> Result<Vec<RunRecord>, String> {
         thalamus_postgres_adapter::PostgresAudit::recover_stale_run_executions(
             self,
+            stale_after_seconds,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn recover_stale_run_execution(
+        &self,
+        run_id: &Uuid,
+        stale_after_seconds: i64,
+    ) -> Result<Option<RunRecord>, String> {
+        thalamus_postgres_adapter::PostgresAudit::recover_stale_run_execution(
+            self,
+            run_id,
             stale_after_seconds,
         )
         .map_err(|e| e.to_string())
