@@ -3226,6 +3226,88 @@ fn finalize_run_call(
     }
 }
 
+/// Keeps an active execution's `execution_claimed_at` fresh while the backend
+/// works. Dropping the guard cancels the heartbeat; a crashed process stops
+/// renewing and its run becomes recoverable after the stale window.
+struct RunLeaseHeartbeat {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunLeaseHeartbeat {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.task.abort();
+    }
+}
+
+/// Renew at the configured interval, but never later than half the stale
+/// window, so one missed renewal still leaves a full interval of margin before
+/// recovery could declare the outcome unknown.
+fn run_lease_heartbeat_interval(
+    stale_after_seconds: i64,
+    configured_seconds: i64,
+) -> std::time::Duration {
+    let stale = stale_after_seconds.max(1);
+    let configured = configured_seconds.max(1);
+    let secs = configured.min((stale / 2).max(1)).max(1);
+    std::time::Duration::from_secs(secs as u64)
+}
+
+fn start_run_lease_heartbeat(state: Arc<AppState>, run_id: Uuid) -> RunLeaseHeartbeat {
+    let interval = run_lease_heartbeat_interval(
+        crate::config::stale_run_seconds(),
+        crate::config::run_heartbeat_seconds(),
+    );
+    start_run_lease_heartbeat_for(state.session_store.clone(), run_id, interval)
+}
+
+fn start_run_lease_heartbeat_for(
+    store: crate::ports::sessions::SharedSessionStore,
+    run_id: Uuid,
+    interval: std::time::Duration,
+) -> RunLeaseHeartbeat {
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick; the claim timestamp is already fresh.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                _ = ticker.tick() => {
+                    let store = store.clone();
+                    let id = run_id;
+                    match tokio::task::spawn_blocking(move || {
+                        store.renew_run_execution_lease(&id)
+                    }).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => {
+                            tracing::warn!(%run_id, "run lease heartbeat found run no longer executing");
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                %run_id,
+                                error = %crate::redact::redact(&err),
+                                "run lease heartbeat failed"
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    RunLeaseHeartbeat {
+        cancel: Some(cancel_tx),
+        task,
+    }
+}
+
 /// POST /rbx/v1/runs/{run_id}/calls — non-streaming run-bound governed call.
 pub async fn rbx_run_call(
     State(state): State<Arc<AppState>>,
@@ -3250,6 +3332,7 @@ pub async fn rbx_run_call(
         }
     };
 
+    let heartbeat = start_run_lease_heartbeat(Arc::clone(&state), prepared.run_id);
     let route = prepared.route.clone();
     let cancel = thalamus_core::CancelToken::new();
     let execution =
@@ -3267,6 +3350,7 @@ pub async fn rbx_run_call(
         };
 
     let post_result = finalize_run_call(&state, &prepared, &execution);
+    drop(heartbeat);
     if let Some(resp) = durable_audit_guard(&state) {
         return resp;
     }
@@ -3374,6 +3458,8 @@ pub async fn rbx_run_call_stream(
     let state_task = Arc::clone(&state);
     tokio::spawn(async move {
         let audit_id = prepared.outcome.audit_id.0.to_string();
+        // Held for the lifetime of the stream task; aborts renewal on every exit path.
+        let _heartbeat = start_run_lease_heartbeat(Arc::clone(&state_task), prepared.run_id);
         // Monotonic per-stream sequence: decision=1, then chunks, then the
         // terminal event. Dedup/ordering key on the wire is run_id+event_seq.
         let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -3524,5 +3610,89 @@ fn decide_to_call_request(req: &DecideRequest) -> CallRequest {
             max_tokens: h.max_tokens,
             max_latency_ms: h.max_latency_ms,
         }),
+    }
+}
+
+#[cfg(test)]
+mod run_lease_heartbeat_tests {
+    use super::*;
+    use crate::ports::sessions::{
+        InMemorySessionStore, NewSession, SessionStore, SharedSessionStore,
+    };
+    use std::sync::Arc;
+
+    fn session_input() -> NewSession {
+        NewSession {
+            tenant: "rbx".to_owned(),
+            product: "kulinaryos".to_owned(),
+            workflow: "coding".to_owned(),
+            principal: Some("test@example.com".to_owned()),
+            delegation_token_id: Some("jti-test".to_owned()),
+            governance_mode: "enforce".to_owned(),
+            repository: None,
+            branch: None,
+            source_system: "thalamus-test".to_owned(),
+            idempotency_key: None,
+        }
+    }
+
+    #[test]
+    fn heartbeat_interval_stays_below_half_the_stale_window() {
+        assert_eq!(
+            run_lease_heartbeat_interval(900, 60),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            run_lease_heartbeat_interval(30, 60),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            run_lease_heartbeat_interval(1, 1),
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn active_heartbeat_keeps_executing_run_fresh_until_dropped() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let session = store.create_session(&session_input()).expect("session");
+        let run = store
+            .create_run(&session.session_id, Some("test-backend"), None)
+            .expect("run");
+        let (claimed, _) = store.claim_run_execution(&run.run_id).expect("claim");
+        assert_eq!(claimed.execution_state, "executing");
+
+        let store_for_heartbeat: SharedSessionStore = store.clone();
+        let guard = start_run_lease_heartbeat_for(
+            store_for_heartbeat,
+            run.run_id,
+            std::time::Duration::from_millis(50),
+        );
+        // Longer than the 1 s stale threshold in recover_stale_run_executions;
+        // without a heartbeat this run would be recovered as outcome_unknown.
+        tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+        let recovered = store
+            .recover_stale_run_executions(1)
+            .expect("recover stale runs");
+        assert!(
+            recovered.is_empty(),
+            "a live heartbeat must prevent stale recovery"
+        );
+        let (still_executing, _) = store
+            .run_with_session(&run.run_id)
+            .expect("lookup")
+            .expect("run exists");
+        assert_eq!(still_executing.execution_state, "executing");
+
+        drop(guard);
+        store
+            .finish_run_execution(&run.run_id, "completed", &serde_json::json!({}))
+            .expect("finish");
+        assert!(
+            !store
+                .renew_run_execution_lease(&run.run_id)
+                .expect("renew after finish"),
+            "finalized runs must not be renewed"
+        );
     }
 }

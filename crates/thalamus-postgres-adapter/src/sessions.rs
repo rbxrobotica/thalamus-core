@@ -861,6 +861,19 @@ impl PostgresAudit {
         })
     }
 
+    /// Refresh the heartbeat timestamp of a live `executing` run.
+    pub fn renew_run_execution_lease(&self, run_id: &Uuid) -> Result<bool, AuditStoreError> {
+        off_runtime(|| {
+            let mut conn = self.pool.get()?;
+            let updated = conn.execute(
+                "UPDATE runs SET execution_claimed_at = now()
+                 WHERE run_id = $1 AND execution_state = 'executing'",
+                &[run_id],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
     /// Scoped variant for the lazy retry path; only `run_id` can transition.
     pub fn recover_stale_run_execution(
         &self,

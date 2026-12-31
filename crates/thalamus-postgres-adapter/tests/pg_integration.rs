@@ -1164,6 +1164,71 @@ fn stale_executing_run_recovers_as_outcome_unknown_without_reexecution() {
 }
 
 #[test]
+fn heartbeat_renewal_keeps_active_run_from_stale_recovery() {
+    let Some(url) = test_url() else {
+        eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");
+        return;
+    };
+    migrate_once(&url);
+    let store = PostgresAudit::connect(&url).expect("connect");
+    let session = store
+        .create_session(&new_session_input(None))
+        .expect("session");
+    let run = store
+        .create_run(&session.session_id, Some("glm-test"), None)
+        .expect("run");
+    store.claim_run_execution(&run.run_id).expect("claim");
+
+    // Simulate a live execution whose claim started 20 minutes ago: a
+    // heartbeat renewal must make it fresh again before recovery sweeps.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("direct client");
+    client
+        .execute(
+            "UPDATE runs SET execution_claimed_at = now() - interval '20 minutes' WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("age claim");
+    assert!(store
+        .renew_run_execution_lease(&run.run_id)
+        .expect("renew active lease"));
+    let age_seconds: f64 = client
+        .query_one(
+            "SELECT EXTRACT(EPOCH FROM (now() - execution_claimed_at))::float8
+             FROM runs WHERE run_id = $1",
+            &[&run.run_id],
+        )
+        .expect("read renewed claim age")
+        .get(0);
+    assert!(
+        age_seconds < 5.0,
+        "heartbeat must refresh the claim timestamp, age={age_seconds}s"
+    );
+    assert!(
+        store
+            .recover_stale_run_executions(900)
+            .expect("recover")
+            .is_empty(),
+        "active heartbeat must prevent stale recovery"
+    );
+
+    store
+        .finish_run_execution(&run.run_id, "completed", &serde_json::json!({}))
+        .expect("finish");
+    assert!(
+        !store
+            .renew_run_execution_lease(&run.run_id)
+            .expect("renew after finish"),
+        "finished runs must not be renewed"
+    );
+    assert!(
+        !store
+            .renew_run_execution_lease(&Uuid::new_v4())
+            .expect("renew unknown"),
+        "unknown runs must not be renewed"
+    );
+}
+
+#[test]
 fn replay_outcomes_and_closed_session_run_replay() {
     let Some(url) = test_url() else {
         eprintln!("skipped: THALAMUS_TEST_DATABASE_URL not set");

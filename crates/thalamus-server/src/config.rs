@@ -106,3 +106,15 @@ pub fn stale_run_seconds() -> i64 {
         .filter(|secs| (30..=86_400).contains(secs))
         .unwrap_or(900)
 }
+
+/// Interval for renewing an active run's execution lease
+/// (`runs.execution_claimed_at`) while backend execution is in flight.
+/// Configurable via `THALAMUS_RUN_HEARTBEAT_SECONDS`; defaults to 60 s and is
+/// clamped by the caller below half of `THALAMUS_STALE_RUN_SECONDS`.
+pub fn run_heartbeat_seconds() -> i64 {
+    std::env::var("THALAMUS_RUN_HEARTBEAT_SECONDS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|secs| (1..=3_600).contains(secs))
+        .unwrap_or(60)
+}

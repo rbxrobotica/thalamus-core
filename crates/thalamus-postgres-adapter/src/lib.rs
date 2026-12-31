@@ -110,8 +110,18 @@ impl PostgresAudit {
     /// Connect and fail fast: the pilot must not run without authoritative
     /// audit storage.
     pub fn connect(database_url: &str) -> Result<Self, AuditStoreError> {
-        let config: postgres::Config = database_url.parse().map_err(AuditStoreError::Postgres)?;
+        let mut config: postgres::Config = database_url
+            .parse::<postgres::Config>()
+            .map_err(AuditStoreError::Postgres)?;
+        config.connect_timeout(Duration::from_secs(5));
         off_runtime(move || {
+            // Direct probe first so startup failures expose the PostgreSQL
+            // cause (e.g. remaining connection slots) instead of only r2d2's
+            // generic timeout wrapper. It uses the same 5 s connect timeout as
+            // the pool so a black-holed database cannot hang startup.
+            let mut probe = config.connect(NoTls)?;
+            probe.batch_execute("SELECT 1")?;
+            drop(probe);
             let manager = PostgresConnectionManager::new(config, NoTls);
             let pool = r2d2::Pool::builder()
                 .max_size(5)

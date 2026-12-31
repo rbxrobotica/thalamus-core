@@ -35,9 +35,15 @@ separate charges.
 ## Crash recovery and indeterminate executions
 
 A governed call atomically claims a run (`execution_state = 'executing'`,
-`execution_claimed_at`). If the server crashes before finalize, the run is
-never automatically re-executed. Startup recovery (and lazy recovery on retry,
-plus the daily maintenance job) marks claims older than
+`execution_claimed_at`). While the backend is in flight (including streaming
+calls), the server renews `execution_claimed_at` as a lease heartbeat every
+`THALAMUS_RUN_HEARTBEAT_SECONDS` (default 60 s, clamped to at most half of the
+stale window). A live execution is therefore not swept just because it exceeds
+15 minutes; only a process that stops renewing becomes recoverable. The
+provider/policy `max_latency_ms` remains the execution deadline enforced by the
+backend adapter. If the server crashes before finalize, the run is never
+automatically re-executed. Startup recovery (and lazy recovery on retry, plus
+the daily maintenance job) marks leases older than
 `THALAMUS_STALE_RUN_SECONDS` (default 900 s) as terminal
 `execution_state = 'outcome_unknown'`, `status = 'failed'`, metadata
 `backend_error = 'execution_interrupted'`, `outcome_unknown = true`. A later

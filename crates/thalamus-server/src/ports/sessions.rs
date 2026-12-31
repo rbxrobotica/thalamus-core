@@ -226,6 +226,10 @@ pub trait SessionStore: Send + Sync {
         run_id: &Uuid,
         stale_after_seconds: i64,
     ) -> Result<Option<RunRecord>, String>;
+    /// Heartbeat for a live execution: refresh `execution_claimed_at` only
+    /// while the run is still `executing`. Returns `false` if the run is no
+    /// longer owned by an active execution (finished/recovered/missing).
+    fn renew_run_execution_lease(&self, run_id: &Uuid) -> Result<bool, String>;
     /// Add consumed tokens to every budget governing this session.
     fn record_usage(&self, session_id: &Uuid, tokens: i64) -> Result<(), String>;
 }
@@ -656,6 +660,18 @@ impl SessionStore for InMemorySessionStore {
             .next())
     }
 
+    fn renew_run_execution_lease(&self, run_id: &Uuid) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap();
+        let Some(run) = state.runs.get_mut(run_id) else {
+            return Ok(false);
+        };
+        if run.execution_state != thalamus_core::RUN_EXECUTION_EXECUTING {
+            return Ok(false);
+        }
+        run.execution_claimed_at = Some(OffsetDateTime::now_utc());
+        Ok(true)
+    }
+
     fn finish_run_execution(
         &self,
         run_id: &Uuid,
@@ -956,6 +972,11 @@ impl SessionStore for thalamus_postgres_adapter::PostgresAudit {
             stale_after_seconds,
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn renew_run_execution_lease(&self, run_id: &Uuid) -> Result<bool, String> {
+        thalamus_postgres_adapter::PostgresAudit::renew_run_execution_lease(self, run_id)
+            .map_err(|e| e.to_string())
     }
 
     fn record_usage(&self, session_id: &Uuid, tokens: i64) -> Result<(), String> {

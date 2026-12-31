@@ -4,11 +4,13 @@
 -- the row previously stayed `executing` forever: neither a retry nor a new
 -- execution could distinguish "never called" from "provider outcome unknown".
 --
--- Record when the claim was made so a controlled recovery can mark stale
--- interrupted executions as `outcome_unknown` without ever redispatching an
--- inference that may already have been billed. Rows already `executing` at
--- migration time had no recorded claim time; give them a full grace window
--- from the migration rather than treating old started_at as immediately stale.
+-- `execution_claimed_at` records the claim time and is renewed as a lease
+-- heartbeat while a live server executes the run. A controlled recovery marks
+-- runs whose heartbeat has been silent longer than the stale window as
+-- `outcome_unknown` without ever redispatching an inference that may already
+-- have been billed. Rows already `executing` at migration time had no recorded
+-- claim time; give them a full grace window from the migration rather than
+-- treating old started_at as immediately stale.
 
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_claimed_at timestamptz;
 
