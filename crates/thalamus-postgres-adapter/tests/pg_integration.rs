@@ -206,6 +206,7 @@ fn new_session_input(idempotency_key: Option<&str>) -> NewSessionInput {
         governance_mode: "governed_llm_access".to_owned(),
         repository: Some("github.com/rbxrobotica/kulinaryos".to_owned()),
         branch: Some("feat/kds-button".to_owned()),
+        source_system: "robson-code".to_owned(),
         idempotency_key: idempotency_key.map(str::to_owned),
     }
 }
@@ -462,6 +463,20 @@ fn idempotent_session_and_run_creation_survive_replay() {
     let second = store.create_session(&input).expect("replay");
     assert_eq!(first.session_id, second.session_id);
 
+    let other = store
+        .create_session(&new_session_input(Some(&key)))
+        .expect("same key under another tenant creates its own session");
+    assert_ne!(first.session_id, other.session_id);
+
+    let mut conflicting_input = new_session_input(Some(&key));
+    conflicting_input.tenant = input.tenant.clone();
+    conflicting_input.source_system = input.source_system.clone();
+    conflicting_input.product = "different-product".to_owned();
+    assert!(matches!(
+        store.create_session(&conflicting_input),
+        Err(thalamus_postgres_adapter::CreateSessionError::IdempotencyConflict)
+    ));
+
     let run_key = format!("idem-run-{}", Uuid::new_v4());
     let run_a = store
         .create_run(&first.session_id, None, Some(&run_key))
@@ -470,6 +485,15 @@ fn idempotent_session_and_run_creation_survive_replay() {
         .create_run(&first.session_id, None, Some(&run_key))
         .expect("replayed run");
     assert_eq!(run_a.run_id, run_b.run_id);
+
+    let run_other = store
+        .create_run(&other.session_id, None, Some(&run_key))
+        .expect("same run key in another session creates its own run");
+    assert_ne!(run_a.run_id, run_other.run_id);
+    assert!(matches!(
+        store.create_run(&first.session_id, Some("other-model"), Some(&run_key)),
+        Err(CreateRunError::IdempotencyConflict)
+    ));
 }
 
 // === Phase 3 slice 4: governance records on the durable store ===

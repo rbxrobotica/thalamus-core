@@ -4,15 +4,19 @@
 //! closed, or a governing budget is exhausted — the budget rows are locked
 //! (`FOR UPDATE`) so concurrent run creation cannot race past a limit.
 //! Idempotency keys make session/run creation retry-safe: a replayed request
-//! returns the originally created row.
+//! returns the originally created row. Keys are scoped (sessions by
+//! tenant + verified client app, runs by owning session) and carry a request
+//! fingerprint, so a differing request under the same key is a conflict
+//! rather than a replay of another row.
 
 use postgres::Transaction;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use thalamus_core::{
-    ApprovalFingerprint, BudgetLine, RecordOutcome, RunRecord, RunStatus, SessionLimits,
-    SessionRecord, SessionStatus, ToolDecisionFingerprint,
+    ApprovalFingerprint, BudgetLine, RecordOutcome, RunCreationFingerprint, RunRecord, RunStatus,
+    SessionCreationFingerprint, SessionLimits, SessionRecord, SessionStatus,
+    ToolDecisionFingerprint,
 };
 
 use crate::{off_runtime, AuditStoreError, PostgresAudit};
@@ -66,7 +70,18 @@ pub struct NewSessionInput {
     /// Client-declared attribution (see migration 0007).
     pub repository: Option<String>,
     pub branch: Option<String>,
+    /// Verified caller client_app_id used to scope idempotency keys.
+    pub source_system: String,
     pub idempotency_key: Option<String>,
+}
+
+/// Why session creation was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum CreateSessionError {
+    #[error("idempotency key conflict: request does not match the original")]
+    IdempotencyConflict,
+    #[error(transparent)]
+    Store(#[from] AuditStoreError),
 }
 
 /// Why an execution claim on a run was refused (1:1 run <-> call invariant).
@@ -96,6 +111,8 @@ pub enum CreateRunError {
     UnknownSession,
     #[error("session is closed")]
     SessionClosed,
+    #[error("idempotency key conflict: request does not match the original")]
+    IdempotencyConflict,
     #[error("budget exhausted for {scope_type} {scope_ref}")]
     BudgetExceeded {
         scope_type: String,
@@ -109,44 +126,100 @@ impl PostgresAudit {
     pub fn create_session(
         &self,
         input: &NewSessionInput,
-    ) -> Result<SessionRecord, AuditStoreError> {
+    ) -> Result<SessionRecord, CreateSessionError> {
         off_runtime(|| {
-            let mut conn = self.pool.get()?;
-            let mut tx = conn.transaction()?;
-            if let Some(key) = &input.idempotency_key {
-                if let Some(row) = tx.query_opt(
-                    "SELECT session_id FROM sessions WHERE idempotency_key = $1",
-                    &[key],
-                )? {
-                    let existing: Uuid = row.get(0);
-                    let record = session_by_id(&mut tx, &existing)?
-                        .expect("idempotency key points at existing session");
-                    tx.commit()?;
-                    return Ok(record);
-                }
-            }
-            let session_id = Uuid::new_v4();
-            tx.execute(
-                "INSERT INTO sessions
-                    (session_id, tenant, product, workflow, principal,
-                     delegation_token_id, governance_mode, repository, branch,
-                     idempotency_key)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-                &[
-                    &session_id,
+            let mut conn = self.pool.get().map_err(AuditStoreError::from)?;
+            let mut tx = conn.transaction().map_err(AuditStoreError::from)?;
+            let fingerprint = input.idempotency_key.as_ref().map(|_| {
+                SessionCreationFingerprint::new(
                     &input.tenant,
+                    &input.source_system,
                     &input.product,
                     &input.workflow,
-                    &input.principal,
-                    &input.delegation_token_id,
+                    input.principal.as_deref(),
+                    input.delegation_token_id.as_deref(),
                     &input.governance_mode,
-                    &input.repository,
-                    &input.branch,
-                    &input.idempotency_key,
-                ],
-            )?;
-            let record = session_by_id(&mut tx, &session_id)?.expect("session row just inserted");
-            tx.commit()?;
+                    input.repository.as_deref(),
+                    input.branch.as_deref(),
+                )
+                .hash_hex()
+            });
+            let session_id = Uuid::new_v4();
+            if let (Some(key), Some(fingerprint)) = (&input.idempotency_key, &fingerprint) {
+                let inserted = tx
+                    .query_opt(
+                        "INSERT INTO sessions
+                            (session_id, tenant, product, workflow, principal,
+                             delegation_token_id, governance_mode, repository, branch,
+                             idempotency_key, source_system, idempotency_fingerprint)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                         ON CONFLICT (tenant, source_system, idempotency_key)
+                             WHERE idempotency_key IS NOT NULL
+                             DO NOTHING
+                         RETURNING session_id",
+                        &[
+                            &session_id,
+                            &input.tenant,
+                            &input.product,
+                            &input.workflow,
+                            &input.principal,
+                            &input.delegation_token_id,
+                            &input.governance_mode,
+                            &input.repository,
+                            &input.branch,
+                            key,
+                            &input.source_system,
+                            fingerprint,
+                        ],
+                    )
+                    .map_err(AuditStoreError::from)?;
+                if inserted.is_none() {
+                    let existing = tx
+                        .query_one(
+                            "SELECT session_id, idempotency_fingerprint FROM sessions
+                             WHERE tenant = $1 AND source_system = $2 AND idempotency_key = $3",
+                            &[&input.tenant, &input.source_system, key],
+                        )
+                        .map_err(AuditStoreError::from)?;
+                    let existing_id: Uuid = existing.get(0);
+                    let existing_fingerprint: Option<String> = existing.get(1);
+                    if existing_fingerprint
+                        .as_deref()
+                        .is_some_and(|stored| stored != fingerprint)
+                    {
+                        tx.rollback().map_err(AuditStoreError::from)?;
+                        return Err(CreateSessionError::IdempotencyConflict);
+                    }
+                    let record = session_by_id(&mut tx, &existing_id)
+                        .map_err(AuditStoreError::from)?
+                        .expect("idempotency key points at existing session");
+                    tx.commit().map_err(AuditStoreError::from)?;
+                    return Ok(record);
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO sessions
+                        (session_id, tenant, product, workflow, principal,
+                         delegation_token_id, governance_mode, repository, branch)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    &[
+                        &session_id,
+                        &input.tenant,
+                        &input.product,
+                        &input.workflow,
+                        &input.principal,
+                        &input.delegation_token_id,
+                        &input.governance_mode,
+                        &input.repository,
+                        &input.branch,
+                    ],
+                )
+                .map_err(AuditStoreError::from)?;
+            }
+            let record = session_by_id(&mut tx, &session_id)
+                .map_err(AuditStoreError::from)?
+                .expect("session row just inserted");
+            tx.commit().map_err(AuditStoreError::from)?;
             Ok(record)
         })
     }
@@ -191,15 +264,23 @@ impl PostgresAudit {
             let mut conn = self.pool.get().map_err(AuditStoreError::from)?;
             let mut tx = conn.transaction().map_err(AuditStoreError::from)?;
 
-            if let Some(key) = idempotency_key {
+            let fingerprint = idempotency_key
+                .map(|_| RunCreationFingerprint::new(*session_id, model_alias).hash_hex());
+
+            if let (Some(key), Some(fingerprint)) = (idempotency_key, &fingerprint) {
                 if let Some(row) = tx
                     .query_opt(
-                        "SELECT run_id FROM runs WHERE idempotency_key = $1",
-                        &[&key],
+                        "SELECT run_id, idempotency_fingerprint FROM runs
+                         WHERE session_id = $1 AND idempotency_key = $2",
+                        &[session_id, &key],
                     )
                     .map_err(AuditStoreError::from)?
                 {
                     let existing: Uuid = row.get(0);
+                    let stored: Option<String> = row.get(1);
+                    if stored.as_deref().is_some_and(|s| s != fingerprint) {
+                        return Err(CreateRunError::IdempotencyConflict);
+                    }
                     let record = run_by_id(&mut tx, &existing)
                         .map_err(AuditStoreError::from)?
                         .expect("idempotency key points at existing run");
@@ -236,12 +317,47 @@ impl PostgresAudit {
             }
 
             let run_id = Uuid::new_v4();
-            tx.execute(
-                "INSERT INTO runs (run_id, session_id, model_alias, idempotency_key)
-                 VALUES ($1, $2, $3, $4)",
-                &[&run_id, session_id, &model_alias, &idempotency_key],
-            )
-            .map_err(AuditStoreError::from)?;
+            if let (Some(key), Some(fingerprint)) = (idempotency_key, &fingerprint) {
+                let inserted = tx
+                    .query_opt(
+                        "INSERT INTO runs
+                            (run_id, session_id, model_alias, idempotency_key,
+                             idempotency_fingerprint)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT (session_id, idempotency_key)
+                             WHERE idempotency_key IS NOT NULL
+                             DO NOTHING
+                         RETURNING run_id",
+                        &[&run_id, session_id, &model_alias, &key, fingerprint],
+                    )
+                    .map_err(AuditStoreError::from)?;
+                if inserted.is_none() {
+                    let existing = tx
+                        .query_one(
+                            "SELECT run_id, idempotency_fingerprint FROM runs
+                             WHERE session_id = $1 AND idempotency_key = $2",
+                            &[session_id, &key],
+                        )
+                        .map_err(AuditStoreError::from)?;
+                    let existing_id: Uuid = existing.get(0);
+                    let stored: Option<String> = existing.get(1);
+                    if stored.as_deref().is_some_and(|s| s != fingerprint) {
+                        return Err(CreateRunError::IdempotencyConflict);
+                    }
+                    let record = run_by_id(&mut tx, &existing_id)
+                        .map_err(AuditStoreError::from)?
+                        .expect("idempotency key points at existing run");
+                    tx.commit().map_err(AuditStoreError::from)?;
+                    return Ok(record);
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO runs (run_id, session_id, model_alias)
+                     VALUES ($1, $2, $3)",
+                    &[&run_id, session_id, &model_alias],
+                )
+                .map_err(AuditStoreError::from)?;
+            }
             let record = run_by_id(&mut tx, &run_id)
                 .map_err(AuditStoreError::from)?
                 .expect("run row just inserted");

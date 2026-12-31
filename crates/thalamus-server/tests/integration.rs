@@ -3589,3 +3589,156 @@ async fn route_lease_reports_policy_prompt_profile() {
 
     assert_eq!(run["route_lease"]["prompt_profile_id"], "rbx.coding.v1");
 }
+
+// === Lifecycle idempotency scoping and request-fingerprint conflicts ===
+
+#[tokio::test]
+async fn rbx_lifecycle_idempotency_is_scoped_and_rejects_conflicts() {
+    let verifier = StaticCredentialVerifier::with_valid(
+        "rbxsess_leandro",
+        rbx_caller("ldamasio@gmail.com", &["kulinaryos:access"]),
+    )
+    .and_valid(
+        "rbxsess_other_app",
+        VerifiedCaller {
+            client_app_id: Some("other-app".to_owned()),
+            ..rbx_caller("other@example.com", &["kulinaryos:access"])
+        },
+    );
+    let (app, _store) = rbx_lifecycle_app_with_verifier(verifier);
+
+    // Same session idempotency key for different tenants must create
+    // independent sessions, and same tenant + different verified client app
+    // must also not collide.
+    let key = uuid::Uuid::new_v4().to_string();
+    let mut req_a = session_request_for_tenant("tenant-a");
+    req_a["idempotency_key"] = json!(key);
+    let (status_a, session_a) = post_json_with_auth(
+        &app,
+        "/rbx/v1/sessions",
+        Some("rbxsess_leandro"),
+        req_a.clone(),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::CREATED);
+    let (status_a_replay, session_a_replay) =
+        post_json_with_auth(&app, "/rbx/v1/sessions", Some("rbxsess_leandro"), req_a).await;
+    assert_eq!(status_a_replay, StatusCode::CREATED);
+    assert_eq!(session_a["session_id"], session_a_replay["session_id"]);
+
+    let mut req_b = session_request_for_tenant("tenant-b");
+    req_b["idempotency_key"] = json!(key);
+    let (status_b, session_b) =
+        post_json_with_auth(&app, "/rbx/v1/sessions", Some("rbxsess_leandro"), req_b).await;
+    assert_eq!(status_b, StatusCode::CREATED);
+    assert_ne!(
+        session_a["session_id"], session_b["session_id"],
+        "same key under a different tenant must not return the first session"
+    );
+
+    let mut req_other = session_request_for_tenant("tenant-a");
+    req_other["idempotency_key"] = json!(key);
+    let (status_other, session_other) = post_json_with_auth(
+        &app,
+        "/rbx/v1/sessions",
+        Some("rbxsess_other_app"),
+        req_other,
+    )
+    .await;
+    assert_eq!(status_other, StatusCode::CREATED);
+    assert_ne!(
+        session_a["session_id"], session_other["session_id"],
+        "same key under a different verified client app must not collide"
+    );
+
+    // Reusing a key for a different session shape is a typed 409, not a
+    // silent replay of the wrong row.
+    let mut conflicting = session_request_for_tenant("tenant-a");
+    conflicting["product"] = json!("different-product");
+    conflicting["idempotency_key"] = json!(key);
+    let (status_conflict, conflict) = post_json_with_auth(
+        &app,
+        "/rbx/v1/sessions",
+        Some("rbxsess_leandro"),
+        conflicting,
+    )
+    .await;
+    assert_eq!(status_conflict, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "idempotency_key_conflict");
+    assert_eq!(conflict["error"]["retryable"], false);
+
+    // Run idempotency is scoped by owning session: the same key under two
+    // sessions creates two distinct runs.
+    let session_a_id = session_a["session_id"].as_str().unwrap().to_owned();
+    let session_b_id = session_b["session_id"].as_str().unwrap().to_owned();
+    let run_key = uuid::Uuid::new_v4().to_string();
+    let run_req = json!({ "model_alias": "glm-test", "idempotency_key": run_key });
+    let (status_ra, run_a) = post_json_with_auth(
+        &app,
+        &format!("/rbx/v1/sessions/{session_a_id}/runs"),
+        Some("rbxsess_leandro"),
+        run_req.clone(),
+    )
+    .await;
+    assert_eq!(status_ra, StatusCode::CREATED);
+    let (status_ra_replay, run_a_replay) = post_json_with_auth(
+        &app,
+        &format!("/rbx/v1/sessions/{session_a_id}/runs"),
+        Some("rbxsess_leandro"),
+        run_req.clone(),
+    )
+    .await;
+    assert_eq!(status_ra_replay, StatusCode::CREATED);
+    assert_eq!(run_a["run_id"], run_a_replay["run_id"]);
+
+    let (status_rb, run_b) = post_json_with_auth(
+        &app,
+        &format!("/rbx/v1/sessions/{session_b_id}/runs"),
+        Some("rbxsess_leandro"),
+        run_req.clone(),
+    )
+    .await;
+    assert_eq!(status_rb, StatusCode::CREATED);
+    assert_ne!(
+        run_a["run_id"], run_b["run_id"],
+        "same run key in a different session must not return the first run"
+    );
+
+    let (status_run_conflict, run_conflict) = post_json_with_auth(
+        &app,
+        &format!("/rbx/v1/sessions/{session_a_id}/runs"),
+        Some("rbxsess_leandro"),
+        json!({ "model_alias": "other-model", "idempotency_key": run_key }),
+    )
+    .await;
+    assert_eq!(status_run_conflict, StatusCode::CONFLICT);
+    assert_eq!(run_conflict["error"]["code"], "idempotency_key_conflict");
+}
+
+#[tokio::test]
+async fn rbx_session_idempotency_requires_verified_client_app_id() {
+    let verifier = StaticCredentialVerifier::with_valid(
+        "rbxsess_unattributed",
+        VerifiedCaller {
+            client_app_id: None,
+            ..rbx_caller("ldamasio@gmail.com", &["kulinaryos:access"])
+        },
+    );
+    let (app, _store) = rbx_lifecycle_app_with_verifier(verifier);
+    let mut req = session_request();
+    req["idempotency_key"] = json!(uuid::Uuid::new_v4().to_string());
+    let (status, body) =
+        post_json_with_auth(&app, "/rbx/v1/sessions", Some("rbxsess_unattributed"), req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "idempotency_requires_client_app_id");
+
+    // Without an idempotency key the same caller still creates sessions.
+    let (status, _) = post_json_with_auth(
+        &app,
+        "/rbx/v1/sessions",
+        Some("rbxsess_unattributed"),
+        session_request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}

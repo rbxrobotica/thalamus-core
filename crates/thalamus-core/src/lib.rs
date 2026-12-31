@@ -16,8 +16,9 @@ pub use domain::{
 };
 pub use flow::{post_call, pre_call, PreCallError, PreCallOutcome};
 pub use governance_idempotency::{
-    ApprovalFingerprint, RecordOutcome, ToolDecisionFingerprint, APPROVAL_FINGERPRINT_SCHEMA,
-    TOOL_DECISION_FINGERPRINT_SCHEMA,
+    ApprovalFingerprint, RecordOutcome, RunCreationFingerprint, SessionCreationFingerprint,
+    ToolDecisionFingerprint, APPROVAL_FINGERPRINT_SCHEMA, RUN_CREATION_FINGERPRINT_SCHEMA,
+    SESSION_CREATION_FINGERPRINT_SCHEMA, TOOL_DECISION_FINGERPRINT_SCHEMA,
 };
 pub use lifecycle::{
     default_governance_mode, default_run_execution_state, BudgetLine, RunRecord, RunStatus,

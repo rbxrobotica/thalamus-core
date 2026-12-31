@@ -8,8 +8,8 @@
 
 mod sessions;
 pub use sessions::{
-    ApprovalRecordInput, ClaimRunError, CreateRunError, NewSessionInput, RecordApprovalError,
-    RecordToolDecisionError,
+    ApprovalRecordInput, ClaimRunError, CreateRunError, CreateSessionError, NewSessionInput,
+    RecordApprovalError, RecordToolDecisionError,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0007_session_attribution",
         include_str!("../migrations/0007_session_attribution.sql"),
+    ),
+    (
+        "0008_idempotency_scoping",
+        include_str!("../migrations/0008_idempotency_scoping.sql"),
     ),
 ];
 
