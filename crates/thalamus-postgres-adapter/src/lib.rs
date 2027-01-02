@@ -126,6 +126,11 @@ impl PostgresAudit {
             let pool = r2d2::Pool::builder()
                 .max_size(5)
                 .connection_timeout(Duration::from_secs(5))
+                // Revalidate every checked-out connection with a simple query.
+                // After a PgBouncer restart or failover, stale pooled sockets
+                // are discarded and replaced instead of failing the caller's
+                // first audited operation.
+                .test_on_check_out(true)
                 .build(manager)?;
             pool.get()?.batch_execute("SELECT 1")?;
             Ok(Self {
